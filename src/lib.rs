@@ -3,5 +3,6 @@
 pub mod app;
 pub mod audio;
 pub mod brain;
+pub mod control;
 pub mod platform;
 pub mod ui;
