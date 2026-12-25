@@ -1,0 +1,310 @@
+//! Persistent application configuration.
+//!
+//! Secrets never belong in this file. Configuration is stored under
+//! `$XDG_CONFIG_HOME/enam/config.json` (or `~/.config/enam/config.json`) and is
+//! written atomically with owner-only permissions.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowConfig {
+    /// Last known top-left position in desktop coordinates. On Wayland this is
+    /// informational only because clients cannot position toplevels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            always_on_top: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub window: WindowConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            window: WindowConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        message: String,
+    },
+    UnsupportedSchema {
+        found: u32,
+        supported: u32,
+    },
+    NoHomeDirectory,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(
+                    f,
+                    "cannot access configuration {}: {source}",
+                    path.display()
+                )
+            }
+            Self::Parse { path, message } => {
+                write!(f, "invalid configuration {}: {message}", path.display())
+            }
+            Self::UnsupportedSchema { found, supported } => write!(
+                f,
+                "configuration schema version {found} is newer than supported version {supported}"
+            ),
+            Self::NoHomeDirectory => write!(f, "cannot determine configuration directory"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Resolve the default configuration file path following the XDG Base
+/// Directory Specification.
+pub fn default_config_path() -> Result<PathBuf, ConfigError> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !dir.is_empty() {
+            return Ok(PathBuf::from(dir).join("enam").join("config.json"));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or(ConfigError::NoHomeDirectory)?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("enam")
+        .join("config.json"))
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    config: AppConfig,
+}
+
+impl ConfigStore {
+    pub fn load(path: PathBuf) -> Result<Self, ConfigError> {
+        let config = match fs::read_to_string(&path) {
+            Ok(contents) => {
+                let config: AppConfig =
+                    serde_json::from_str(&contents).map_err(|err| ConfigError::Parse {
+                        path: path.clone(),
+                        message: err.to_string(),
+                    })?;
+                if config.schema_version > SCHEMA_VERSION {
+                    return Err(ConfigError::UnsupportedSchema {
+                        found: config.schema_version,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+                config
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.clone(),
+                    source,
+                })
+            }
+        };
+        Ok(Self { path, config })
+    }
+
+    /// Load the configuration, falling back to defaults on error while keeping
+    /// the error so the UI can report it.
+    pub fn load_or_default(path: PathBuf) -> (Self, Option<ConfigError>) {
+        match Self::load(path.clone()) {
+            Ok(store) => (store, None),
+            Err(err) => {
+                let store = Self {
+                    path,
+                    config: AppConfig::default(),
+                };
+                (store, Some(err))
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut AppConfig {
+        &mut self.config
+    }
+
+    pub fn set_window_position(&mut self, x: i32, y: i32) {
+        self.config.window.x = Some(x);
+        self.config.window.y = Some(y);
+    }
+
+    pub fn save(&self) -> Result<(), ConfigError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let json =
+            serde_json::to_string_pretty(&self.config).map_err(|err| ConfigError::Parse {
+                path: self.path.clone(),
+                message: err.to_string(),
+            })?;
+
+        let tmp_path = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path).map_err(|source| ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.write_all(json.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|source| ConfigError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        drop(file);
+        fs::rename(&tmp_path, &self.path).map_err(|source| ConfigError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_path(name: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "enam-config-test-{}-{}-{}",
+                std::process::id(),
+                name,
+                id
+            ))
+            .join("config.json")
+    }
+
+    #[test]
+    fn missing_file_yields_defaults_without_creating_it() {
+        let path = temp_path("missing");
+        let store = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(store.config().schema_version, SCHEMA_VERSION);
+        assert!(store.config().window.always_on_top);
+        assert_eq!(store.config().window.x, None);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn save_and_reload_roundtrip_persists_position() {
+        let path = temp_path("roundtrip");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        store.set_window_position(120, 48);
+        store.save().unwrap();
+
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(loaded.config().window.x, Some(120));
+        assert_eq!(loaded.config().window.y, Some(48));
+        assert!(loaded.config().window.always_on_top);
+
+        // No leftover temporary file.
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn malformed_file_is_reported_and_falls_back() {
+        let path = temp_path("malformed");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ not json").unwrap();
+
+        let (store, error) = ConfigStore::load_or_default(path.clone());
+        assert!(error.is_some());
+        assert_eq!(store.config(), &AppConfig::default());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn future_schema_is_rejected() {
+        let path = temp_path("schema");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"schema_version": 99, "window": {}}"#).unwrap();
+
+        let (store, error) = ConfigStore::load_or_default(path.clone());
+        assert!(matches!(
+            error,
+            Some(ConfigError::UnsupportedSchema { found: 99, .. })
+        ));
+        assert_eq!(store.config().schema_version, SCHEMA_VERSION);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn partial_window_config_uses_defaults() {
+        let path = temp_path("partial");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "window": {"x": 10, "y": 20}}"#,
+        )
+        .unwrap();
+
+        let store = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(store.config().window.x, Some(10));
+        assert_eq!(store.config().window.y, Some(20));
+        assert!(store.config().window.always_on_top);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

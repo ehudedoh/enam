@@ -1,0 +1,21 @@
+[package]
+name = "enam"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "ENAM — autonomous desktop assistant for Linux"
+repository = "https://github.com/ehudedoh/enam"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+glib = "0.18"
+gtk4 = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
