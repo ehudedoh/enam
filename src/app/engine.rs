@@ -79,6 +79,12 @@ impl EngineHandle {
         &self.level
     }
 
+    /// Clone the bounded command sender so UI callbacks can enqueue commands
+    /// without borrowing the engine handle.
+    pub fn command_sender(&self) -> SyncSender<UiCommand> {
+        self.commands.clone()
+    }
+
     /// Request a clean shutdown and wait for the engine thread to finish.
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.thread.take() {
