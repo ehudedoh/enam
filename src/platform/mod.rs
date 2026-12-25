@@ -6,9 +6,18 @@
 //! interactive moves and does not persist a position it cannot restore.
 
 pub mod x11;
+pub mod x11_input;
 
 use gtk4::gdk;
 use gtk4::gdk::prelude::*;
+
+/// Whether the session is a Wayland session (with or without XWayland).
+pub fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|value| value == "wayland")
+            .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBackend {

@@ -370,8 +370,10 @@ dependencies = [
  "cpal",
  "glib",
  "gtk4",
+ "libloading",
  "serde",
  "serde_json",
+ "xkeysym",
 ]
 
 [[package]]
@@ -1776,6 +1778,12 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "xkeysym"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "zmij"

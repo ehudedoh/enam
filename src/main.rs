@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use enam::app::config::{default_config_path, ConfigStore};
+use enam::control::InputBackend;
 use enam::platform::PlatformCapabilities;
 use enam::ui::run_application;
 
@@ -53,5 +54,19 @@ fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
         "Can restore saved position: {}",
         capabilities.can_persist_position
     );
+    println!("Wayland session: {}", enam::platform::is_wayland_session());
+    match enam::platform::x11_input::X11Input::connect() {
+        Ok(backend) => {
+            let input = backend.capabilities();
+            println!("Input backend: {}", input.description);
+            println!("Can inject pointer: {}", input.pointer);
+            println!("Can inject keyboard: {}", input.keyboard);
+            println!("Can inject text: {}", input.text_entry);
+            println!("Can scroll horizontally: {}", input.horizontal_scroll);
+        }
+        Err(err) => {
+            println!("Input backend: unavailable ({err})");
+        }
+    }
     Ok(())
 }
