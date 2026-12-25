@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gtk4 as gtk;
@@ -17,9 +17,10 @@ use gtk4::{gdk, glib};
 
 use crate::app::config::ConfigStore;
 use crate::app::engine::EngineHandle;
-use crate::app::events::{ChatMessage, EngineUpdate};
+use crate::app::events::{ChatMessage, EngineUpdate, UiCommand};
 use crate::app::state::{AgentState, Snapshot, StateMachine};
 use crate::platform::{self, x11, PlatformCapabilities, WindowBackend};
+use crate::safety::emergency_stop::DoubleEscape;
 use crate::ui::panel::{ExpandedPanel, PANEL_HEIGHT, PANEL_WIDTH};
 use crate::ui::pill::{PillView, PILL_HEIGHT, PILL_WIDTH};
 use crate::ui::{theme, CommandSink, QuitApp, ToggleExpand};
@@ -38,9 +39,35 @@ struct AppUi {
     /// Saved (or last known) top-left position of the Floating Pill.
     pill_position: Rc<RefCell<Option<(i32, i32)>>>,
     engine: RefCell<Option<EngineHandle>>,
+    /// Double-Escape emergency stop gesture detector.
+    escape_detector: RefCell<DoubleEscape>,
+    /// Whether the physical Escape key is currently held (suppresses repeat).
+    escape_held: Cell<bool>,
 }
 
 impl AppUi {
+    /// Handle an Escape key press. The first press collapses an expanded
+    /// panel; two presses within the configured interval trigger an emergency
+    /// stop directly in the engine, independent of any AI provider.
+    fn handle_escape_press(&self) {
+        if self.escape_held.replace(true) {
+            return;
+        }
+        if self.expanded.get() {
+            self.collapse();
+        }
+        if self.escape_detector.borrow_mut().press(Instant::now()) {
+            self.trigger_emergency_stop();
+        }
+    }
+
+    fn handle_escape_release(&self) {
+        self.escape_held.set(false);
+    }
+
+    fn trigger_emergency_stop(&self) {
+        sent_emergency_stop(self.engine.borrow().as_ref());
+    }
     fn handle_update(&self, update: EngineUpdate) {
         match update {
             EngineUpdate::Snapshot(snapshot) => {
@@ -264,6 +291,11 @@ fn build_window(
     window.set_child(Some(&pill.root));
     window.set_default_size(PILL_WIDTH, PILL_HEIGHT);
 
+    let escape_interval = store
+        .borrow()
+        .config()
+        .emergency_stop
+        .double_escape_interval();
     let ui = Rc::new(AppUi {
         window: window.clone(),
         pill,
@@ -274,6 +306,8 @@ fn build_window(
         capabilities,
         pill_position: Rc::clone(&pill_position),
         engine: RefCell::new(Some(engine)),
+        escape_detector: RefCell::new(DoubleEscape::new(escape_interval)),
+        escape_held: Cell::new(false),
     });
 
     {
@@ -344,13 +378,19 @@ fn build_window(
         controller.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Escape {
                 if let Some(ui) = weak.upgrade() {
-                    if ui.expanded.get() {
-                        ui.collapse();
-                        return glib::Propagation::Stop;
-                    }
+                    ui.handle_escape_press();
+                    return glib::Propagation::Stop;
                 }
             }
             glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&ui);
+        controller.connect_key_released(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                if let Some(ui) = weak.upgrade() {
+                    ui.handle_escape_release();
+                }
+            }
         });
         window.add_controller(controller);
     }
@@ -387,6 +427,16 @@ fn build_window(
     }
 
     Ok(ui)
+}
+
+/// Send an emergency Stop to the engine, independent of the AI model.
+/// Returns false only if the engine is gone or its queue is saturated.
+fn sent_emergency_stop(engine: Option<&EngineHandle>) -> bool {
+    let sent = engine.is_some_and(|engine| engine.send(UiCommand::Stop));
+    if !sent {
+        eprintln!("ENAM: emergency stop could not be sent to the engine");
+    }
+    sent
 }
 
 /// Launch the native GTK4 application and block until the window closes.

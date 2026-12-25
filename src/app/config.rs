@@ -9,10 +9,14 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::safety::emergency_stop::{clamp_interval_ms, DEFAULT_DOUBLE_ESCAPE_MS};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowConfig {
     /// Last known top-left position in desktop coordinates. On Wayland this is
     /// informational only because clients cannot position toplevels.
@@ -38,11 +42,36 @@ impl Default for WindowConfig {
     }
 }
 
+/// User safety settings. The emergency gesture is always available even when
+/// no AI provider is configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmergencyStopConfig {
+    /// Maximum time between two Escape presses, in milliseconds.
+    pub double_escape_ms: u64,
+}
+
+impl Default for EmergencyStopConfig {
+    fn default() -> Self {
+        Self {
+            double_escape_ms: DEFAULT_DOUBLE_ESCAPE_MS,
+        }
+    }
+}
+
+impl EmergencyStopConfig {
+    /// Effective double-Escape interval, clamped to a safe short range.
+    pub fn double_escape_interval(&self) -> Duration {
+        Duration::from_millis(clamp_interval_ms(self.double_escape_ms))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub window: WindowConfig,
+    pub emergency_stop: EmergencyStopConfig,
 }
 
 impl Default for AppConfig {
@@ -50,6 +79,7 @@ impl Default for AppConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             window: WindowConfig::default(),
+            emergency_stop: EmergencyStopConfig::default(),
         }
     }
 }
@@ -221,6 +251,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::emergency_stop::{MAX_DOUBLE_ESCAPE_MS, MIN_DOUBLE_ESCAPE_MS};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -244,6 +275,10 @@ mod tests {
         assert_eq!(store.config().schema_version, SCHEMA_VERSION);
         assert!(store.config().window.always_on_top);
         assert_eq!(store.config().window.x, None);
+        assert_eq!(
+            store.config().emergency_stop.double_escape_ms,
+            DEFAULT_DOUBLE_ESCAPE_MS
+        );
         assert!(!path.exists());
     }
 
@@ -305,6 +340,63 @@ mod tests {
         assert_eq!(store.config().window.x, Some(10));
         assert_eq!(store.config().window.y, Some(20));
         assert!(store.config().window.always_on_top);
+        assert_eq!(
+            store.config().emergency_stop.double_escape_ms,
+            DEFAULT_DOUBLE_ESCAPE_MS
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn emergency_stop_interval_is_configurable_and_clamped() {
+        let path = temp_path("emergency");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "emergency_stop": {"double_escape_ms": 350}}"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(store.config().emergency_stop.double_escape_ms, 350);
+        assert_eq!(
+            store.config().emergency_stop.double_escape_interval(),
+            Duration::from_millis(350)
+        );
+
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "emergency_stop": {"double_escape_ms": 1}}"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(store.config().emergency_stop.double_escape_ms, 1);
+        assert_eq!(
+            store.config().emergency_stop.double_escape_interval(),
+            Duration::from_millis(MIN_DOUBLE_ESCAPE_MS)
+        );
+
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "emergency_stop": {"double_escape_ms": 999999}}"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(
+            store.config().emergency_stop.double_escape_interval(),
+            Duration::from_millis(MAX_DOUBLE_ESCAPE_MS)
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn emergency_stop_settings_roundtrip() {
+        let path = temp_path("emergency-roundtrip");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        store.config_mut().emergency_stop.double_escape_ms = 420;
+        store.save().unwrap();
+
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(loaded.config().emergency_stop.double_escape_ms, 420);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
