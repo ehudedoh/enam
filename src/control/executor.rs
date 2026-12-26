@@ -207,6 +207,7 @@ mod tests {
     fn full_capabilities() -> InputCapabilities {
         InputCapabilities {
             pointer: true,
+            pointer_absolute: true,
             keyboard: true,
             text_entry: true,
             horizontal_scroll: true,
@@ -423,5 +424,54 @@ mod tests {
             executor.execute(&DesktopAction::PointerMove { x: 10, y: 10 }, &cancel),
             Err(ExecutionError::Cancelled)
         );
+    }
+
+    #[test]
+    fn absolute_pointer_actions_require_absolute_capability() {
+        let mut capabilities = full_capabilities();
+        capabilities.pointer_absolute = false;
+        let (backend, performed) = MockBackend::new(capabilities);
+        let mut executor = executor_with(backend, PermissionSet::all());
+        let cancel = CancellationToken::new();
+
+        for action in [
+            DesktopAction::PointerMove { x: 10, y: 10 },
+            DesktopAction::PointerClick {
+                x: 10,
+                y: 10,
+                button: MouseButton::Left,
+                count: ClickCount::Single,
+            },
+        ] {
+            assert!(matches!(
+                executor.execute(&action, &cancel),
+                Err(ExecutionError::Backend(InputError::Unsupported { .. }))
+            ));
+        }
+        assert!(performed.lock().unwrap().is_empty());
+
+        let relative_actions = [
+            DesktopAction::PointerMoveRelative { dx: 5, dy: -5 },
+            DesktopAction::PointerDown {
+                button: MouseButton::Left,
+            },
+            DesktopAction::PointerUp {
+                button: MouseButton::Left,
+            },
+            DesktopAction::Scroll {
+                delta_x: 2,
+                delta_y: -3,
+            },
+            DesktopAction::TypeText {
+                text: "ok".to_string(),
+            },
+            DesktopAction::KeyPress {
+                chord: KeyChord::key(Key::Char('a')),
+            },
+        ];
+        for action in &relative_actions {
+            executor.execute(action, &cancel).unwrap();
+        }
+        assert_eq!(performed.lock().unwrap().len(), relative_actions.len());
     }
 }

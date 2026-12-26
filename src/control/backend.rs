@@ -9,6 +9,9 @@ use super::cancellation::{CancellationToken, Cancelled};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputCapabilities {
     pub pointer: bool,
+    /// Pointer actions can target absolute desktop coordinates. Relative
+    /// movement, buttons and wheel scrolling do not require this.
+    pub pointer_absolute: bool,
     pub keyboard: bool,
     pub text_entry: bool,
     pub horizontal_scroll: bool,
@@ -20,6 +23,7 @@ impl InputCapabilities {
     pub fn none(description: impl Into<String>) -> Self {
         Self {
             pointer: false,
+            pointer_absolute: false,
             keyboard: false,
             text_entry: false,
             horizontal_scroll: false,
@@ -30,9 +34,10 @@ impl InputCapabilities {
     pub fn supports(&self, action: &DesktopAction) -> bool {
         match action {
             DesktopAction::Wait { .. } => true,
-            DesktopAction::PointerMove { .. }
-            | DesktopAction::PointerMoveRelative { .. }
-            | DesktopAction::PointerClick { .. }
+            DesktopAction::PointerMove { .. } | DesktopAction::PointerClick { .. } => {
+                self.pointer && self.pointer_absolute
+            }
+            DesktopAction::PointerMoveRelative { .. }
             | DesktopAction::PointerDown { .. }
             | DesktopAction::PointerUp { .. } => self.pointer,
             DesktopAction::Scroll { delta_x, .. } => {

@@ -9,14 +9,17 @@ repository = "https://github.com/ehudedoh/enam"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+async-io = "=1.13.0"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
+futures-lite = "=1.13.0"
 glib = "0.18"
 gtk4 = "0.7"
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xkeysym = "0.2"
+zbus = "=3.15.2"
 
 [profile.release]
 opt-level = 2

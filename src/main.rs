@@ -60,12 +60,39 @@ fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
             let input = backend.capabilities();
             println!("Input backend: {}", input.description);
             println!("Can inject pointer: {}", input.pointer);
+            println!(
+                "Can position pointer absolutely: {}",
+                input.pointer_absolute
+            );
             println!("Can inject keyboard: {}", input.keyboard);
             println!("Can inject text: {}", input.text_entry);
             println!("Can scroll horizontally: {}", input.horizontal_scroll);
         }
         Err(err) => {
             println!("Input backend: unavailable ({err})");
+        }
+    }
+    match enam::platform::wayland_input::probe_wayland_portal() {
+        Ok(probe) => {
+            println!(
+                "Wayland portal: available (RemoteDesktop interface version {})",
+                probe.version
+            );
+            println!(
+                "Wayland portal available devices: {} ({})",
+                probe.available_device_types,
+                enam::platform::wayland_input::describe_device_types(probe.available_device_types)
+            );
+            println!(
+                "Wayland portal requests: {} ({})",
+                enam::platform::wayland_input::requested_device_types(),
+                enam::platform::wayland_input::describe_device_types(
+                    enam::platform::wayland_input::requested_device_types()
+                )
+            );
+        }
+        Err(err) => {
+            println!("Wayland portal: unavailable ({err})");
         }
     }
     Ok(())

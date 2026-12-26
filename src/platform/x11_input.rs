@@ -157,6 +157,7 @@ impl X11Input {
             xtst,
             capabilities: InputCapabilities {
                 pointer: true,
+                pointer_absolute: true,
                 keyboard: true,
                 text_entry: true,
                 horizontal_scroll: true,
