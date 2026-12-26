@@ -186,8 +186,10 @@ unsafe fn create_window() -> Option<TestWindow> {
 
     activate_window(display, window);
     XSync(display, 0);
-    // Give the window manager a moment to grant keyboard focus.
-    std::thread::sleep(Duration::from_millis(150));
+    // XWayland hands X11 keyboard focus over asynchronously after
+    // `_NET_ACTIVE_WINDOW`; give the compositor time to complete the switch
+    // before the test injects keys.
+    std::thread::sleep(Duration::from_millis(2000));
     Some(TestWindow { display, window })
 }
 
