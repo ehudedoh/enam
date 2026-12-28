@@ -11,6 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::audio::capture::{AudioCaptureOptions, DEFAULT_MAX_BUFFER_SECONDS};
+use crate::audio::language::SpeechLanguage;
+use crate::audio::model::WhisperModelSize;
+use crate::audio::stt::SttConfig;
+use crate::audio::vad::VadConfig;
 use crate::safety::emergency_stop::{clamp_interval_ms, DEFAULT_DOUBLE_ESCAPE_MS};
 use crate::vision::observation::ObservationConfig;
 use crate::vision::preprocess::PreprocessMode;
@@ -104,6 +109,82 @@ impl VisionConfig {
     }
 }
 
+/// Local audio input, speech recognition, and speech playback settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// CPAL input device name. `None` uses the system default microphone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_device: Option<String>,
+    pub language: SpeechLanguage,
+    pub model: WhisperModelSize,
+    /// Optional explicit path to a whisper.cpp GGML model (including
+    /// quantized models). `None` uses the managed model directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<PathBuf>,
+    pub max_buffer_seconds: u32,
+    pub whisper_threads: u16,
+    pub tts_enabled: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            language: SpeechLanguage::English,
+            model: WhisperModelSize::Base,
+            model_path: None,
+            max_buffer_seconds: DEFAULT_MAX_BUFFER_SECONDS,
+            whisper_threads: 4,
+            tts_enabled: true,
+        }
+    }
+}
+
+impl AudioConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .input_device
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("audio input_device must not be empty".to_string());
+        }
+        if self.max_buffer_seconds == 0 || self.max_buffer_seconds > 600 {
+            return Err("audio max_buffer_seconds must be between 1 and 600".to_string());
+        }
+        if self.whisper_threads == 0 || self.whisper_threads > 64 {
+            return Err("audio whisper_threads must be between 1 and 64".to_string());
+        }
+        if self
+            .model_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err("audio model_path must not be empty".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn capture_options(&self) -> AudioCaptureOptions {
+        AudioCaptureOptions {
+            device_name: self.input_device.clone(),
+            max_buffer_seconds: self.max_buffer_seconds,
+            vad: VadConfig::default(),
+            ..AudioCaptureOptions::default()
+        }
+    }
+
+    pub fn stt_config(&self) -> SttConfig {
+        SttConfig {
+            model: self.model,
+            model_path: self.model_path.clone(),
+            language: self.language,
+            threads: self.whisper_threads,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -111,6 +192,7 @@ pub struct AppConfig {
     pub window: WindowConfig,
     pub emergency_stop: EmergencyStopConfig,
     pub vision: VisionConfig,
+    pub audio: AudioConfig,
 }
 
 impl Default for AppConfig {
@@ -120,6 +202,7 @@ impl Default for AppConfig {
             window: WindowConfig::default(),
             emergency_stop: EmergencyStopConfig::default(),
             vision: VisionConfig::default(),
+            audio: AudioConfig::default(),
         }
     }
 }
@@ -206,6 +289,12 @@ impl ConfigStore {
                     return Err(ConfigError::Parse {
                         path: path.clone(),
                         message: format!("invalid vision configuration: {message}"),
+                    });
+                }
+                if let Err(message) = config.audio.validate() {
+                    return Err(ConfigError::Parse {
+                        path: path.clone(),
+                        message: format!("invalid audio configuration: {message}"),
                     });
                 }
                 config
@@ -501,6 +590,53 @@ mod tests {
         .unwrap();
         let (_, error) = ConfigStore::load_or_default(path.clone());
         assert!(matches!(error, Some(ConfigError::Parse { .. })));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn audio_defaults_and_roundtrip_are_explicit() {
+        let config = AudioConfig::default();
+        assert_eq!(config.language, SpeechLanguage::English);
+        assert_eq!(config.model, WhisperModelSize::Base);
+        assert!(config.tts_enabled);
+        assert_eq!(config.max_buffer_seconds, DEFAULT_MAX_BUFFER_SECONDS);
+        let capture = config.capture_options();
+        assert_eq!(capture.device_name, None);
+        assert_eq!(capture.max_buffer_seconds, DEFAULT_MAX_BUFFER_SECONDS);
+        let stt = config.stt_config();
+        assert_eq!(stt.language, SpeechLanguage::English);
+        assert_eq!(stt.threads, 4);
+
+        let path = temp_path("audio-roundtrip");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        store.config_mut().audio = AudioConfig {
+            input_device: Some("USB Microphone".to_string()),
+            language: SpeechLanguage::French,
+            model: WhisperModelSize::BaseQ5_1,
+            model_path: Some(PathBuf::from("/models/custom.bin")),
+            max_buffer_seconds: 20,
+            whisper_threads: 2,
+            tts_enabled: false,
+        };
+        store.save().unwrap();
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(loaded.config().audio, store.config().audio);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_audio_settings_are_rejected() {
+        let path = temp_path("audio-invalid");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for body in [
+            r#"{"schema_version": 1, "audio": {"max_buffer_seconds": 0}}"#,
+            r#"{"schema_version": 1, "audio": {"whisper_threads": 0}}"#,
+            r#"{"schema_version": 1, "audio": {"input_device": "  "}}"#,
+            r#"{"schema_version": 1, "audio": {"language": "klingon"}}"#,
+        ] {
+            fs::write(&path, body).unwrap();
+            let (_, error) = ConfigStore::load_or_default(path.clone());
+            assert!(matches!(error, Some(ConfigError::Parse { .. })), "{body}");
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

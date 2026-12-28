@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::app::config::VisionConfig;
+use crate::app::config::{AudioConfig, VisionConfig};
 use crate::app::events::{ChatMessage, EngineUpdate, UiCommand};
 use crate::app::state::{AgentState, StateMachine};
-use crate::audio::{AudioCapture, AudioLevel};
+use crate::audio::{
+    AudioCapture, AudioLevel, SpeechPlayer, SttError, WhisperRecognizer, SPEECH_SAMPLE_RATE,
+};
 use crate::brain::conversation::Conversation;
 use crate::vision::runtime::{should_observe, VisionService, VisionStatus};
 
@@ -35,9 +37,14 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Spawn the engine thread. Must be called before taking `take_updates`
-    /// and driving it from the GLib main loop.
+    /// Spawn the engine thread with default audio settings. Must be called
+    /// before taking `take_updates` and driving it from the GLib main loop.
     pub fn spawn(vision: VisionConfig) -> Result<Self> {
+        Self::spawn_with_audio(vision, AudioConfig::default())
+    }
+
+    /// Spawn the engine thread with configured vision and audio settings.
+    pub fn spawn_with_audio(vision: VisionConfig, audio: AudioConfig) -> Result<Self> {
         let (update_tx, update_rx) = async_channel::bounded::<EngineUpdate>(UPDATE_QUEUE_BOUND);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_QUEUE_BOUND);
         let level = AudioLevel::new();
@@ -51,7 +58,7 @@ impl EngineHandle {
                     // The receiver is closed during shutdown to unblock this.
                     let _ = update_tx.send_blocking(update);
                 };
-                let mut engine = Engine::new(updates, engine_level, vision);
+                let mut engine = Engine::new_with_audio(updates, engine_level, vision, audio);
                 engine.emit_initial();
                 engine.run(cmd_rx);
             })
@@ -127,9 +134,19 @@ pub struct Engine {
     machine: StateMachine,
     conversation: Conversation,
     audio: Option<AudioCapture>,
+    audio_config: AudioConfig,
+    recognizer: WhisperRecognizer,
+    speech: SpeechPlayer,
     level: AudioLevel,
     vision: VisionService,
     emit: UpdateSink,
+}
+
+struct CaptureResult {
+    seconds: f64,
+    samples: Vec<f32>,
+    dropped: u64,
+    speech_detected: bool,
 }
 
 impl Engine {
@@ -138,19 +155,43 @@ impl Engine {
         level: AudioLevel,
         vision: VisionConfig,
     ) -> Self {
-        let service = VisionService::new(vision.observation_config());
-        Self::with_vision(emit, level, service)
+        Self::new_with_audio(emit, level, vision, AudioConfig::default())
     }
 
+    pub fn new_with_audio(
+        emit: impl FnMut(EngineUpdate) + Send + 'static,
+        level: AudioLevel,
+        vision: VisionConfig,
+        audio_config: AudioConfig,
+    ) -> Self {
+        let service = VisionService::new(vision.observation_config());
+        Self::with_audio(emit, level, service, audio_config)
+    }
+
+    #[cfg(test)]
     fn with_vision(
         emit: impl FnMut(EngineUpdate) + Send + 'static,
         level: AudioLevel,
         vision: VisionService,
     ) -> Self {
+        Self::with_audio(emit, level, vision, AudioConfig::default())
+    }
+
+    fn with_audio(
+        emit: impl FnMut(EngineUpdate) + Send + 'static,
+        level: AudioLevel,
+        vision: VisionService,
+        audio_config: AudioConfig,
+    ) -> Self {
+        let recognizer = WhisperRecognizer::new(audio_config.stt_config());
+        let speech = SpeechPlayer::new(audio_config.language, audio_config.tts_enabled);
         Self {
             machine: StateMachine::new(),
             conversation: Conversation::new(),
             audio: None,
+            audio_config,
+            recognizer,
+            speech,
             level,
             vision,
             emit: Box::new(emit),
@@ -195,6 +236,7 @@ impl Engine {
             }
         }
         self.vision.shutdown();
+        self.speech.stop();
         self.stop_audio();
     }
 
@@ -231,6 +273,14 @@ impl Engine {
             self.stop_audio();
             self.report_error(message);
             self.sync_vision(false);
+            return;
+        }
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(AudioCapture::take_utterance_end)
+        {
+            self.stop_listening();
         }
     }
 
@@ -255,11 +305,30 @@ impl Engine {
         if self.machine.state() == AgentState::Listening {
             return;
         }
+        // Push-to-talk barges in: stop any response before opening the
+        // microphone so speaker output cannot feed back into recognition.
+        self.speech.stop();
+        // Voice steering: speaking while a task is active interrupts that
+        // task before capture begins. The resulting transcript enters the
+        // same shared session through `submit_text`.
+        if matches!(
+            self.machine.state(),
+            AgentState::Processing
+                | AgentState::Observing
+                | AgentState::Acting
+                | AgentState::Waiting
+        ) {
+            self.stop_audio();
+            if self.machine.stop().is_ok() {
+                self.publish_snapshot();
+            }
+        }
         // Validate the transition first, then open the device for real.
         if self.machine.start_listening().is_err() {
             return;
         }
-        match AudioCapture::start(self.level.clone()) {
+        let options = self.audio_config.capture_options();
+        match AudioCapture::start_with_options(self.level.clone(), options) {
             Ok(capture) => {
                 self.audio = Some(capture);
                 self.publish_snapshot();
@@ -274,33 +343,67 @@ impl Engine {
         if self.machine.state() != AgentState::Listening {
             return;
         }
-        let captured = self.stop_audio();
+        let Some(captured) = self.finish_capture() else {
+            if let Err(err) = self.machine.finish_listening() {
+                self.report_error(err.to_string());
+            } else {
+                self.publish_snapshot();
+            }
+            return;
+        };
         if let Err(err) = self.machine.finish_listening() {
             self.report_error(err.to_string());
             return;
         }
-        let seconds = captured.unwrap_or(0.0);
-        let note = if seconds > 0.0 {
-            format!(
-                "Microphone capture stopped ({seconds:.1} s captured). Speech recognition is not configured yet."
-            )
-        } else {
-            "Microphone capture stopped. Speech recognition is not configured yet.".to_string()
-        };
         self.publish_snapshot();
-        self.system_message(note);
+        if !captured.speech_detected {
+            self.system_message(format!(
+                "No speech detected ({:.1} s captured).",
+                captured.seconds
+            ));
+            return;
+        }
+        if captured.dropped > 0 {
+            self.system_message(format!(
+                "Audio buffer limit reached; {} sample(s) were discarded.",
+                captured.dropped
+            ));
+        }
+        match self
+            .recognizer
+            .transcribe(&captured.samples, SPEECH_SAMPLE_RATE)
+        {
+            Ok(transcript) => {
+                self.submit_text(&transcript.text);
+            }
+            Err(SttError::EmptyTranscript) => {
+                self.system_message("No speech was recognized.");
+            }
+            Err(err) => {
+                self.report_error(format!("Speech recognition failed: {err}"));
+            }
+        }
+    }
+
+    fn finish_capture(&mut self) -> Option<CaptureResult> {
+        let mut capture = self.audio.take()?;
+        let seconds = capture.captured_seconds();
+        let speech_detected = capture.speech_detected();
+        capture.stop();
+        let (samples, dropped) = capture.drain_samples();
+        self.level.clear();
+        Some(CaptureResult {
+            seconds,
+            samples,
+            dropped,
+            speech_detected,
+        })
     }
 
     /// Stop and drop any active capture. Returns the captured duration in
     /// seconds when a capture session was active.
     fn stop_audio(&mut self) -> Option<f64> {
-        let seconds = self.audio.take().map(|mut capture| {
-            let seconds = capture.captured_seconds();
-            capture.stop();
-            seconds
-        });
-        self.level.clear();
-        seconds
+        self.finish_capture().map(|captured| captured.seconds)
     }
 
     fn submit_text(&mut self, text: &str) {
@@ -312,6 +415,7 @@ impl Engine {
         if self.machine.state() == AgentState::Listening {
             self.stop_audio();
         }
+        self.speech.stop();
 
         // Typing while a task is running is real steering: interrupt the
         // current plan and start a new request in the same session.
@@ -344,7 +448,8 @@ impl Engine {
                 if self.machine.complete(true, reply.clone()).is_ok() {
                     self.publish_snapshot();
                 }
-                self.record_and_send(ChatMessage::assistant(reply));
+                self.record_and_send(ChatMessage::assistant(reply.clone()));
+                self.speak_reply(&reply);
             }
             Err(err) => {
                 let message = err.to_string();
@@ -356,8 +461,22 @@ impl Engine {
         }
     }
 
+    fn speak_reply(&mut self, text: &str) {
+        if !self.audio_config.tts_enabled {
+            return;
+        }
+        if let Err(err) = self.speech.speak(text) {
+            self.system_message(format!("Speech playback error: {err}"));
+        }
+    }
+
     fn stop(&mut self) {
+        let was_speaking = self.speech.is_speaking();
+        self.speech.stop();
         if !self.machine.snapshot().can_stop() {
+            if was_speaking {
+                self.system_message("Speech playback stopped.");
+            }
             return;
         }
         self.stop_audio();
@@ -370,6 +489,7 @@ impl Engine {
     }
 
     fn take_over(&mut self) {
+        self.speech.stop();
         match self.machine.take_over() {
             Ok(_) => {
                 self.publish_snapshot();
@@ -393,15 +513,19 @@ impl Engine {
 
         match snapshot.state {
             // Resuming a listening session opens the audio device again.
-            AgentState::Listening => match AudioCapture::start(self.level.clone()) {
-                Ok(capture) => {
-                    self.audio = Some(capture);
-                    self.publish_snapshot();
+            AgentState::Listening => {
+                self.speech.stop();
+                let options = self.audio_config.capture_options();
+                match AudioCapture::start_with_options(self.level.clone(), options) {
+                    Ok(capture) => {
+                        self.audio = Some(capture);
+                        self.publish_snapshot();
+                    }
+                    Err(err) => {
+                        self.report_error(format!("Microphone unavailable: {err:#}"));
+                    }
                 }
-                Err(err) => {
-                    self.report_error(format!("Microphone unavailable: {err:#}"));
-                }
-            },
+            }
             // Pending confirmations are shown again without replaying actions.
             AgentState::Waiting => {
                 self.publish_snapshot();
@@ -424,6 +548,7 @@ impl Engine {
         if self.machine.state() != AgentState::Interrupted {
             return;
         }
+        self.speech.stop();
         self.stop_audio();
         if self.machine.cancel_interrupted().is_ok() {
             self.publish_snapshot();
@@ -453,6 +578,7 @@ impl Engine {
     }
 
     fn dismiss(&mut self) {
+        self.speech.stop();
         if matches!(
             self.machine.state(),
             AgentState::Error | AgentState::Completed

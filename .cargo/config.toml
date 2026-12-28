@@ -1,0 +1,5 @@
+# whisper-rs-sys 0.10 runs bindgen 0.69 against the bundled whisper.cpp header.
+# Newer libclang versions (e.g. LLVM 22) emit opaque C structs for that old
+# bindgen, so use the exact bindings shipped with the crate instead.
+[env]
+WHISPER_DONT_GENERATE_BINDINGS = "1"

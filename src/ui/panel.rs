@@ -1,6 +1,6 @@
 //! Compact expanded conversation panel opened from the Floating Pill.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -10,7 +10,7 @@ use gtk4::prelude::*;
 
 use crate::app::events::{ChatMessage, ProviderStatus, Role, UiCommand};
 use crate::app::state::{AgentState, ConfirmationKind, Snapshot};
-use crate::ui::{CommandSink, QuitApp, ToggleExpand};
+use crate::ui::{CommandSink, PushToTalk, QuitApp, ToggleExpand};
 use crate::vision::runtime::VisionStatus;
 
 pub const PANEL_WIDTH: i32 = 390;
@@ -52,12 +52,11 @@ pub struct ExpandedPanel {
     entry: gtk::Entry,
     mic_button: gtk::Button,
     stop_button: gtk::Button,
-    current_state: Rc<Cell<AgentState>>,
     send: CommandSink,
 }
 
 impl ExpandedPanel {
-    pub fn new(send: CommandSink, collapse: ToggleExpand, quit: QuitApp) -> Self {
+    pub fn new(send: CommandSink, collapse: ToggleExpand, quit: QuitApp, ptt: PushToTalk) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.set_css_classes(&["panel-surface"]);
         root.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
@@ -212,23 +211,11 @@ impl ExpandedPanel {
         input_box.append(&send_button);
         input_row.append(&input_box);
 
-        let current_state = Rc::new(Cell::new(AgentState::Idle));
-
         let mic_button = gtk::Button::from_icon_name("audio-input-microphone-symbolic");
         mic_button.set_css_classes(&["flat-icon", "mic-button"]);
-        mic_button.set_tooltip_text(Some("Start listening"));
+        mic_button.set_tooltip_text(Some("Hold to talk (push-to-talk)"));
         mic_button.set_valign(gtk::Align::Center);
-        {
-            let send_mic = Rc::clone(&send);
-            let state = Rc::clone(&current_state);
-            mic_button.connect_clicked(move |_| {
-                if state.get() == AgentState::Listening {
-                    send_mic(UiCommand::StopListening);
-                } else {
-                    send_mic(UiCommand::StartListening);
-                }
-            });
-        }
+        ptt.attach(&mic_button, &send);
 
         let stop_button = gtk::Button::from_icon_name("process-stop-symbolic");
         stop_button.set_css_classes(&["flat-icon", "stop-button"]);
@@ -288,7 +275,6 @@ impl ExpandedPanel {
             entry,
             mic_button,
             stop_button,
-            current_state,
             send,
         }
     }
@@ -387,7 +373,6 @@ impl ExpandedPanel {
     }
 
     pub fn render(&self, snapshot: &Snapshot) {
-        self.current_state.set(snapshot.state);
         self.status_label.set_text(snapshot.state.label());
 
         // Current task.
@@ -514,14 +499,16 @@ impl ExpandedPanel {
                 .set_icon_name("media-playback-stop-symbolic");
             self.mic_button
                 .set_css_classes(&["flat-icon", "recording-button"]);
-            self.mic_button.set_tooltip_text(Some("Stop listening"));
+            self.mic_button
+                .set_tooltip_text(Some("Release to finish listening"));
             self.mic_button.set_sensitive(true);
         } else {
             self.mic_button
                 .set_icon_name("audio-input-microphone-symbolic");
             self.mic_button
                 .set_css_classes(&["flat-icon", "mic-button"]);
-            self.mic_button.set_tooltip_text(Some("Start listening"));
+            self.mic_button
+                .set_tooltip_text(Some("Hold to talk (push-to-talk)"));
             self.mic_button.set_sensitive(matches!(
                 snapshot.state,
                 AgentState::Idle

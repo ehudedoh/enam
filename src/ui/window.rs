@@ -23,7 +23,7 @@ use crate::platform::{self, x11, PlatformCapabilities, WindowBackend};
 use crate::safety::emergency_stop::DoubleEscape;
 use crate::ui::panel::{ExpandedPanel, PANEL_HEIGHT, PANEL_WIDTH};
 use crate::ui::pill::{PillView, PILL_HEIGHT, PILL_WIDTH};
-use crate::ui::{theme, CommandSink, QuitApp, ToggleExpand};
+use crate::ui::{theme, CommandSink, PushToTalk, QuitApp, ToggleExpand};
 
 const APPLICATION_ID: &str = "io.github.ehudedoh.enam";
 const LEVEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -237,7 +237,9 @@ fn build_window(
     let capabilities = PlatformCapabilities::detect(&display);
 
     let vision_config = store.borrow().config().vision.clone();
-    let mut engine = EngineHandle::spawn(vision_config).context("cannot start the ENAM engine")?;
+    let audio_config = store.borrow().config().audio.clone();
+    let mut engine = EngineHandle::spawn_with_audio(vision_config, audio_config)
+        .context("cannot start the ENAM engine")?;
     let updates = engine
         .take_updates()
         .context("engine update channel is unavailable")?;
@@ -288,8 +290,14 @@ fn build_window(
         })
     };
 
-    let pill = PillView::new(Rc::clone(&send), Rc::clone(&toggle_click));
-    let panel = ExpandedPanel::new(Rc::clone(&send), Rc::clone(&toggle_click), quit);
+    let ptt = PushToTalk::new();
+    let pill = PillView::new(Rc::clone(&send), Rc::clone(&toggle_click), ptt.clone());
+    let panel = ExpandedPanel::new(
+        Rc::clone(&send),
+        Rc::clone(&toggle_click),
+        quit,
+        ptt.clone(),
+    );
     window.set_child(Some(&pill.root));
     window.set_default_size(PILL_WIDTH, PILL_HEIGHT);
 
@@ -393,6 +401,25 @@ fn build_window(
                     ui.handle_escape_release();
                 }
             }
+        });
+        window.add_controller(controller);
+    }
+
+    // Release a held push-to-talk gesture even if the Floating Pill rebuilt
+    // its microphone button while the pointer or finger was still down.
+    {
+        let release_ptt = ptt;
+        let release_send = Rc::clone(&send);
+        let controller = gtk::EventControllerLegacy::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        controller.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
+            ) {
+                release_ptt.release(&release_send);
+            }
+            glib::Propagation::Proceed
         });
         window.add_controller(controller);
     }

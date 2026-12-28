@@ -1,10 +1,16 @@
 //! ENAM desktop assistant entry point.
 
+use std::io::Write as _;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use enam::app::config::{default_config_path, ConfigStore};
+use enam::app::config::{default_config_path, AudioConfig, ConfigStore};
+use enam::audio::{
+    default_model_dir, download_model, list_input_devices, local_tts_available, model_status,
+    WhisperModelSize,
+};
 use enam::control::cancellation::CancellationToken;
 use enam::control::InputBackend;
 use enam::platform::PlatformCapabilities;
@@ -26,6 +32,9 @@ struct Cli {
     /// Genuinely observe the desktop for this many seconds and print events.
     #[arg(long, value_name = "SECONDS", value_parser = parse_observe_seconds)]
     observe: Option<u64>,
+    /// Explicitly download and validate a local Whisper model, showing progress.
+    #[arg(long, value_name = "SIZE")]
+    download_model: Option<WhisperModelSize>,
 }
 
 fn parse_observe_seconds(value: &str) -> std::result::Result<u64, String> {
@@ -42,8 +51,16 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = default_config_path().map_err(|err| anyhow::anyhow!(err))?;
 
+    if let Some(size) = cli.download_model {
+        return download_whisper_model(size);
+    }
+
     if cli.diagnostics {
-        return print_diagnostics(&config_path);
+        let (store, warning) = ConfigStore::load_or_default(config_path.clone());
+        if let Some(warning) = warning {
+            println!("Configuration warning: {warning}");
+        }
+        return print_diagnostics(&config_path, &store.config().audio);
     }
 
     let (store, warning) = ConfigStore::load_or_default(config_path);
@@ -128,7 +145,33 @@ fn observe_desktop(config: ObservationConfig, seconds: u64) -> Result<()> {
     Ok(())
 }
 
-fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
+fn download_whisper_model(size: WhisperModelSize) -> Result<()> {
+    let directory = default_model_dir().map_err(|err| anyhow::anyhow!(err))?;
+    println!("Whisper model: {size} ({})", size.description());
+    println!("Destination: {}", directory.display());
+    let mut last_percent = u32::MAX;
+    let mut last_megabytes = u64::MAX;
+    let path = download_model(size, &directory, |progress| {
+        let percent = (progress.fraction() * 100.0) as u32;
+        let megabyte = 1_000_000u64;
+        let downloaded_mb = progress.downloaded_bytes / megabyte;
+        if percent != last_percent || downloaded_mb != last_megabytes {
+            last_percent = percent;
+            last_megabytes = downloaded_mb;
+            print!(
+                "\rDownloading: {percent:>3}% ({:.1}/{:.1} MB)",
+                progress.downloaded_bytes as f64 / megabyte as f64,
+                progress.estimated_total_bytes as f64 / megabyte as f64
+            );
+            let _ = std::io::stdout().flush();
+        }
+    })
+    .map_err(|err| anyhow::anyhow!(err))?;
+    println!("\nModel ready: {}", path.display());
+    Ok(())
+}
+
+fn print_diagnostics(config_path: &Path, audio: &AudioConfig) -> Result<()> {
     gtk4::init().context("cannot initialize GTK4 (is a graphical display available?)")?;
     let display = gtk4::gdk::Display::default().context("no display is available")?;
     let capabilities = PlatformCapabilities::detect(&display);
@@ -189,6 +232,49 @@ fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
             println!("Wayland portal: unavailable ({err})");
         }
     }
+    println!("Audio language: {}", audio.language);
+    println!("Audio buffer: {} s", audio.max_buffer_seconds);
+    match list_input_devices() {
+        Ok(devices) => {
+            println!("Audio input devices: {}", devices.len());
+            for device in &devices {
+                let marker = if device.is_default { " (default)" } else { "" };
+                println!("  - {}{}", device.name, marker);
+            }
+            if let Some(selected) = &audio.input_device {
+                let available = devices.iter().any(|device| device.name == *selected);
+                println!(
+                    "Selected input: {} ({})",
+                    selected,
+                    if available { "available" } else { "not found" }
+                );
+            } else {
+                println!("Selected input: system default");
+            }
+        }
+        Err(err) => println!("Audio input devices: unavailable ({err:#})"),
+    }
+    match model_status(audio.model, audio.model_path.as_deref()) {
+        Ok(status) => {
+            println!(
+                "Whisper model: {} ({}) -> {}",
+                status.size,
+                status.size.description(),
+                status.detail
+            );
+            println!("Whisper model path: {}", status.path.display());
+            println!("Whisper model loading: lazy (only on first transcription)");
+            println!("Whisper threads: {}", audio.whisper_threads);
+        }
+        Err(err) => println!("Whisper model: unavailable ({err})"),
+    }
+    println!("Speech recognition language: {}", audio.language);
+    match local_tts_available() {
+        Ok(version) => println!("Local TTS (spd-say): available ({version})"),
+        Err(err) => println!("Local TTS (spd-say): unavailable ({err})"),
+    }
+    println!("TTS enabled: {}", audio.tts_enabled);
+
     match enam::platform::x11_capture::probe_x11_capture() {
         Ok(probe) => {
             println!(

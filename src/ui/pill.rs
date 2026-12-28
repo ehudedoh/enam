@@ -11,7 +11,7 @@ use crate::app::events::UiCommand;
 use crate::app::state::{AgentState, Snapshot};
 use crate::platform::{x11, PlatformCapabilities, WindowBackend};
 use crate::ui::waveform::Waveform;
-use crate::ui::{CommandSink, ToggleExpand};
+use crate::ui::{CommandSink, PushToTalk, ToggleExpand};
 
 /// Fixed pill size so state changes never resize or shift the floating window.
 pub const PILL_WIDTH: i32 = 310;
@@ -89,11 +89,12 @@ pub struct PillView {
     waveform: Waveform,
     send: CommandSink,
     toggle_expand: ToggleExpand,
+    ptt: PushToTalk,
     current_state: Cell<AgentState>,
 }
 
 impl PillView {
-    pub fn new(send: CommandSink, toggle_expand: ToggleExpand) -> Self {
+    pub fn new(send: CommandSink, toggle_expand: ToggleExpand, ptt: PushToTalk) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.set_css_classes(&["pill-surface", "state-idle"]);
         root.set_valign(gtk::Align::Center);
@@ -149,6 +150,7 @@ impl PillView {
             waveform: Waveform::new(),
             send,
             toggle_expand,
+            ptt,
             current_state: Cell::new(AgentState::Idle),
         };
         view.render(&Snapshot {
@@ -266,22 +268,14 @@ impl PillView {
 
         match snapshot.state {
             AgentState::Idle => {
-                let send_mic = Rc::clone(&send);
-                self.controls.append(&icon_button(
-                    "audio-input-microphone-symbolic",
-                    "Start listening",
-                    &["mic-button"],
-                    move || {
-                        send_mic(UiCommand::StartListening);
-                    },
-                ));
+                self.controls.append(&self.ptt_button());
                 self.controls.append(&expand);
             }
             AgentState::Listening => {
                 let send_stop = Rc::clone(&send);
                 self.controls.append(&icon_button(
                     "media-playback-stop-symbolic",
-                    "Stop listening",
+                    "Release to finish listening",
                     &["recording-button"],
                     move || {
                         send_stop(UiCommand::StopListening);
@@ -346,15 +340,7 @@ impl PillView {
                 self.controls.append(&expand);
             }
             AgentState::Completed => {
-                let send_mic = Rc::clone(&send);
-                self.controls.append(&icon_button(
-                    "audio-input-microphone-symbolic",
-                    "New voice request",
-                    &["mic-button"],
-                    move || {
-                        send_mic(UiCommand::StartListening);
-                    },
-                ));
+                self.controls.append(&self.ptt_button());
                 let send_dismiss = Rc::clone(&send);
                 self.controls.append(&icon_button(
                     "window-close-symbolic",
@@ -367,15 +353,7 @@ impl PillView {
                 self.controls.append(&expand);
             }
             AgentState::Error => {
-                let send_mic = Rc::clone(&send);
-                self.controls.append(&icon_button(
-                    "audio-input-microphone-symbolic",
-                    "Retry with microphone",
-                    &["mic-button"],
-                    move || {
-                        send_mic(UiCommand::StartListening);
-                    },
-                ));
+                self.controls.append(&self.ptt_button());
                 let send_dismiss = Rc::clone(&send);
                 self.controls.append(&icon_button(
                     "window-close-symbolic",
@@ -388,6 +366,15 @@ impl PillView {
                 self.controls.append(&expand);
             }
         }
+    }
+
+    fn ptt_button(&self) -> gtk::Button {
+        let button = gtk::Button::from_icon_name("audio-input-microphone-symbolic");
+        button.set_css_classes(&["flat-icon", "mic-button"]);
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some("Hold to talk (push-to-talk)"));
+        self.ptt.attach(&button, &self.send);
+        button
     }
 
     pub fn update_level(&self, level: f32) {
