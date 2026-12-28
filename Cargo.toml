@@ -15,11 +15,15 @@ cpal = "0.15"
 futures-lite = "=1.13.0"
 glib = "0.18"
 gtk4 = "0.7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xkeysym = "0.2"
 zbus = "=3.15.2"
+
+[build-dependencies]
+cc = "1.15.0"
 
 [profile.release]
 opt-level = 2

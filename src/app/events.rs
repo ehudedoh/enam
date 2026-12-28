@@ -1,6 +1,7 @@
 //! Typed events exchanged between the GTK interface and the application engine.
 
 use crate::app::state::Snapshot;
+use crate::vision::runtime::VisionStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -87,6 +88,7 @@ pub enum EngineUpdate {
     Snapshot(Snapshot),
     Message(ChatMessage),
     Provider(ProviderStatus),
+    Vision(VisionStatus),
 }
 
 #[cfg(test)]

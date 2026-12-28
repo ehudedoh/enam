@@ -82,6 +82,7 @@ impl AppUi {
             }
             EngineUpdate::Message(message) => self.panel.append_message(&message),
             EngineUpdate::Provider(status) => self.panel.update_provider(&status),
+            EngineUpdate::Vision(status) => self.panel.update_vision(&status),
         }
     }
 
@@ -235,7 +236,8 @@ fn build_window(
     let display = gdk::Display::default().context("no graphical display is available")?;
     let capabilities = PlatformCapabilities::detect(&display);
 
-    let mut engine = EngineHandle::spawn().context("cannot start the ENAM engine")?;
+    let vision_config = store.borrow().config().vision.clone();
+    let mut engine = EngineHandle::spawn(vision_config).context("cannot start the ENAM engine")?;
     let updates = engine
         .take_updates()
         .context("engine update channel is unavailable")?;

@@ -11,6 +11,7 @@ use gtk4::prelude::*;
 use crate::app::events::{ChatMessage, ProviderStatus, Role, UiCommand};
 use crate::app::state::{AgentState, ConfirmationKind, Snapshot};
 use crate::ui::{CommandSink, QuitApp, ToggleExpand};
+use crate::vision::runtime::VisionStatus;
 
 pub const PANEL_WIDTH: i32 = 390;
 pub const PANEL_HEIGHT: i32 = 520;
@@ -36,6 +37,7 @@ pub struct ExpandedPanel {
     pub root: gtk::Box,
     status_label: gtk::Label,
     provider_label: gtk::Label,
+    vision_label: gtk::Label,
     scrolled: gtk::ScrolledWindow,
     list: gtk::ListBox,
     placeholder: RefCell<Option<gtk::ListBoxRow>>,
@@ -101,6 +103,15 @@ impl ExpandedPanel {
         provider_label.set_ellipsize(pango::EllipsizeMode::End);
         provider_label.set_tooltip_text(Some("Status of the configured AI provider"));
         root.append(&provider_label);
+
+        // ---------- Local observation status ----------
+        let vision_label = gtk::Label::new(Some("Vision: BALANCED · idle (no capture)"));
+        vision_label.set_css_classes(&["provider-label", "vision-label"]);
+        vision_label.set_halign(gtk::Align::Start);
+        vision_label.set_xalign(0.0);
+        vision_label.set_ellipsize(pango::EllipsizeMode::End);
+        vision_label.set_tooltip_text(Some("Status of local screen observation"));
+        root.append(&vision_label);
 
         // ---------- Conversation ----------
         let list = gtk::ListBox::new();
@@ -262,6 +273,7 @@ impl ExpandedPanel {
             root,
             status_label: state_badge,
             provider_label,
+            vision_label,
             scrolled,
             list,
             placeholder: RefCell::new(Some(placeholder_row)),
@@ -295,6 +307,36 @@ impl ExpandedPanel {
         } else {
             self.provider_label.set_css_classes(&["provider-label"]);
         }
+    }
+
+    pub fn update_vision(&self, status: &VisionStatus) {
+        self.vision_label
+            .set_text(&format!("Vision: {}", status.summary));
+        if status.active {
+            self.vision_label
+                .set_css_classes(&["provider-label", "vision-label", "available"]);
+        } else {
+            self.vision_label
+                .set_css_classes(&["provider-label", "vision-label"]);
+        }
+        let stats = &status.stats;
+        let mut tooltip = format!(
+            "Mode: {}\nCaptured: {}\nAccepted: {}\nDuplicate: {}\nRejected: {}\nQueue: {} frame(s), {} byte(s)",
+            status.mode.label(),
+            stats.frames_captured,
+            stats.frames_accepted,
+            stats.duplicate_frames,
+            stats.rejected_frames,
+            stats.queue_frames,
+            stats.queue_bytes
+        );
+        if let Some(backend) = status.backend {
+            tooltip.push_str(&format!("\nBackend: {}", backend.label()));
+        }
+        if let Some(error) = &status.last_error {
+            tooltip.push_str(&format!("\nLast error: {error}"));
+        }
+        self.vision_label.set_tooltip_text(Some(&tooltip));
     }
 
     pub fn append_message(&self, message: &ChatMessage) {

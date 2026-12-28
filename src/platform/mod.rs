@@ -5,8 +5,10 @@
 //! force them above other windows, so ENAM falls back to compositor-managed
 //! interactive moves and does not persist a position it cannot restore.
 
+pub mod wayland_capture;
 pub mod wayland_input;
 pub mod x11;
+pub mod x11_capture;
 pub mod x11_input;
 
 use gtk4::gdk;

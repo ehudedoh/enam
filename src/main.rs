@@ -1,11 +1,17 @@
 //! ENAM desktop assistant entry point.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use enam::app::config::{default_config_path, ConfigStore};
+use enam::control::cancellation::CancellationToken;
 use enam::control::InputBackend;
 use enam::platform::PlatformCapabilities;
 use enam::ui::run_application;
+use enam::vision::capture::CaptureTarget;
+use enam::vision::observation::{ObservationConfig, ObservationSession, ObservationStopReason};
+use enam::vision::runtime::connect_preferred_source;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -17,6 +23,19 @@ struct Cli {
     /// Print configuration and window-backend capabilities, then exit.
     #[arg(long)]
     diagnostics: bool,
+    /// Genuinely observe the desktop for this many seconds and print events.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_observe_seconds)]
+    observe: Option<u64>,
+}
+
+fn parse_observe_seconds(value: &str) -> std::result::Result<u64, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| "SECONDS must be a positive integer".to_string())?;
+    if !(1..=3600).contains(&seconds) {
+        return Err("SECONDS must be between 1 and 3600".to_string());
+    }
+    Ok(seconds)
 }
 
 fn main() -> Result<()> {
@@ -31,7 +50,82 @@ fn main() -> Result<()> {
     if let Some(warning) = &warning {
         eprintln!("ENAM configuration warning: {warning}");
     }
+    if let Some(seconds) = cli.observe {
+        let observation = store.config().vision.observation_config();
+        return observe_desktop(observation, seconds);
+    }
     run_application(store, warning.map(|err| err.to_string()))
+}
+
+fn observe_desktop(config: ObservationConfig, seconds: u64) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let source = connect_preferred_source(CaptureTarget::PrimaryMonitor, &cancel)
+        .map_err(|err| anyhow::anyhow!("cannot start screen observation: {err}"))?;
+    let mut session = ObservationSession::new(source, config)
+        .map_err(|err| anyhow::anyhow!("invalid observation configuration: {err}"))?;
+    let started_event = session.started_event();
+    println!("{}", started_event.kind.summary());
+
+    let started = Instant::now();
+    let duration = Duration::from_secs(seconds);
+    let mut capture_failed = false;
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= duration {
+            if let Some(event) = session.stop(elapsed, ObservationStopReason::Requested) {
+                println!(
+                    "[{:>6.2}s] {}",
+                    event.elapsed.as_secs_f64(),
+                    event.kind.summary()
+                );
+            }
+            break;
+        }
+        let next = session.next_capture_at();
+        if elapsed < next {
+            let until_due = next - elapsed;
+            let until_end = duration.saturating_sub(elapsed);
+            let wait = until_due
+                .min(until_end)
+                .min(Duration::from_millis(50))
+                .max(Duration::from_millis(1));
+            std::thread::sleep(wait);
+            continue;
+        }
+        let timeout = duration
+            .saturating_sub(elapsed)
+            .min(Duration::from_millis(100));
+        let events = session.poll_if_due(timeout, elapsed);
+        for event in &events {
+            println!(
+                "[{:>6.2}s] {}",
+                event.elapsed.as_secs_f64(),
+                event.kind.summary()
+            );
+        }
+        if session.is_stopped() {
+            capture_failed = matches!(
+                session.stop_reason(),
+                Some(ObservationStopReason::CaptureError(_))
+            );
+            break;
+        }
+    }
+    let stats = session.stats();
+    println!(
+        "Observation summary: captured {}, accepted {}, duplicate {}, rejected {}, encoded {} bytes, queue {} frame(s)/{} bytes",
+        stats.frames_captured,
+        stats.frames_accepted,
+        stats.duplicate_frames,
+        stats.rejected_frames,
+        stats.encoded_bytes,
+        stats.queue_frames,
+        stats.queue_bytes
+    );
+    if capture_failed {
+        anyhow::bail!("screen observation stopped after a capture error");
+    }
+    Ok(())
 }
 
 fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
@@ -93,6 +187,71 @@ fn print_diagnostics(config_path: &std::path::Path) -> Result<()> {
         }
         Err(err) => {
             println!("Wayland portal: unavailable ({err})");
+        }
+    }
+    match enam::platform::x11_capture::probe_x11_capture() {
+        Ok(probe) => {
+            println!(
+                "X11 screen capture: connected ({} monitor(s), {}x{}+{}+{})",
+                probe.monitors.len(),
+                probe.default_rect.width,
+                probe.default_rect.height,
+                probe.default_rect.x,
+                probe.default_rect.y
+            );
+            println!(
+                "X11 native capture session: {}",
+                if probe.real_x11_session {
+                    "available"
+                } else {
+                    "unavailable (Wayland/XWayland; use Wayland ScreenCast)"
+                }
+            );
+        }
+        Err(err) => {
+            println!("X11 screen capture: unavailable ({err})");
+        }
+    }
+    match enam::platform::wayland_capture::probe_wayland_screencast() {
+        Ok(probe) => {
+            println!(
+                "Wayland ScreenCast portal: available (interface version {})",
+                probe.portal_version
+            );
+            println!(
+                "Wayland ScreenCast sources: {} ({})",
+                probe.available_source_types,
+                enam::platform::wayland_capture::describe_screencast_source_types(
+                    probe.available_source_types
+                )
+            );
+            println!(
+                "Wayland ScreenCast cursor modes: {} ({})",
+                probe.available_cursor_modes,
+                enam::platform::wayland_capture::describe_cursor_modes(
+                    probe.available_cursor_modes
+                )
+            );
+            println!(
+                "PipeWire runtime: {} ({})",
+                if probe.pipewire_available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                probe.pipewire_detail
+            );
+            println!(
+                "SPA video POD shim: {}",
+                if probe.spa_shim_available {
+                    "compiled"
+                } else {
+                    "not compiled"
+                }
+            );
+        }
+        Err(err) => {
+            println!("Wayland ScreenCast portal: unavailable ({err})");
         }
     }
     Ok(())

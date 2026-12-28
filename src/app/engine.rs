@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::app::config::VisionConfig;
 use crate::app::events::{ChatMessage, EngineUpdate, UiCommand};
 use crate::app::state::{AgentState, StateMachine};
 use crate::audio::{AudioCapture, AudioLevel};
 use crate::brain::conversation::Conversation;
+use crate::vision::runtime::{should_observe, VisionService, VisionStatus};
 
 /// Bounded command queue between the UI and the engine.
 const COMMAND_QUEUE_BOUND: usize = 64;
@@ -35,7 +37,7 @@ pub struct EngineHandle {
 impl EngineHandle {
     /// Spawn the engine thread. Must be called before taking `take_updates`
     /// and driving it from the GLib main loop.
-    pub fn spawn() -> Result<Self> {
+    pub fn spawn(vision: VisionConfig) -> Result<Self> {
         let (update_tx, update_rx) = async_channel::bounded::<EngineUpdate>(UPDATE_QUEUE_BOUND);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_QUEUE_BOUND);
         let level = AudioLevel::new();
@@ -49,7 +51,7 @@ impl EngineHandle {
                     // The receiver is closed during shutdown to unblock this.
                     let _ = update_tx.send_blocking(update);
                 };
-                let mut engine = Engine::new(updates, engine_level);
+                let mut engine = Engine::new(updates, engine_level, vision);
                 engine.emit_initial();
                 engine.run(cmd_rx);
             })
@@ -126,16 +128,31 @@ pub struct Engine {
     conversation: Conversation,
     audio: Option<AudioCapture>,
     level: AudioLevel,
+    vision: VisionService,
     emit: UpdateSink,
 }
 
 impl Engine {
-    pub fn new(emit: impl FnMut(EngineUpdate) + Send + 'static, level: AudioLevel) -> Self {
+    pub fn new(
+        emit: impl FnMut(EngineUpdate) + Send + 'static,
+        level: AudioLevel,
+        vision: VisionConfig,
+    ) -> Self {
+        let service = VisionService::new(vision.observation_config());
+        Self::with_vision(emit, level, service)
+    }
+
+    fn with_vision(
+        emit: impl FnMut(EngineUpdate) + Send + 'static,
+        level: AudioLevel,
+        vision: VisionService,
+    ) -> Self {
         Self {
             machine: StateMachine::new(),
             conversation: Conversation::new(),
             audio: None,
             level,
+            vision,
             emit: Box::new(emit),
         }
     }
@@ -161,6 +178,7 @@ impl Engine {
     pub fn emit_initial(&mut self) {
         self.publish_snapshot();
         self.send(EngineUpdate::Provider(self.conversation.provider_status()));
+        self.send(EngineUpdate::Vision(VisionStatus::idle(self.vision.mode())));
     }
 
     fn run(&mut self, rx: Receiver<UiCommand>) {
@@ -176,6 +194,7 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        self.vision.shutdown();
         self.stop_audio();
     }
 
@@ -194,10 +213,16 @@ impl Engine {
             UiCommand::Dismiss => self.dismiss(),
             UiCommand::Shutdown => return false,
         }
+        // Never leave screen capture running after a command moved the
+        // assistant out of an active working state. Starting capture is
+        // deferred to the periodic tick so brief command-side states do not
+        // open a backend needlessly.
+        self.sync_vision(false);
         true
     }
 
     fn tick(&mut self) {
+        self.sync_vision(true);
         if self.machine.state() != AgentState::Listening {
             return;
         }
@@ -205,6 +230,24 @@ impl Engine {
         if let Some(message) = error {
             self.stop_audio();
             self.report_error(message);
+            self.sync_vision(false);
+        }
+    }
+
+    /// Keep the observation service aligned with the assistant state. Screen
+    /// capture is only allowed in active working states and is stopped
+    /// immediately in Idle, Listening, Interrupted, Completed, and Error.
+    fn sync_vision(&mut self, allow_start: bool) {
+        let should_capture = should_observe(self.machine.state());
+        if should_capture {
+            if allow_start {
+                self.vision.set_active(true);
+            }
+        } else {
+            self.vision.set_active(false);
+        }
+        for status in self.vision.drain() {
+            self.send(EngineUpdate::Vision(status));
         }
     }
 
@@ -433,6 +476,14 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::app::state::AgentState;
+    use crate::control::geometry::Rect;
+    use crate::vision::capture::{CaptureError, FramePoll, FrameSource, MonitorInfo};
+    use crate::vision::frame::CaptureBackendKind;
+    use crate::vision::preprocess::PreprocessMode;
+    use crate::vision::runtime::{Connector, VisionService};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     fn test_engine() -> (Engine, Receiver<EngineUpdate>) {
         let (tx, rx) = mpsc::channel();
@@ -441,6 +492,7 @@ mod tests {
                 let _ = tx.send(update);
             },
             AudioLevel::new(),
+            VisionConfig::default(),
         );
         (engine, rx)
     }
@@ -461,6 +513,10 @@ mod tests {
         assert!(updates.iter().any(|update| matches!(
             update,
             EngineUpdate::Provider(status) if !status.available
+        )));
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            EngineUpdate::Vision(status) if !status.active
         )));
     }
 
@@ -530,5 +586,149 @@ mod tests {
             engine.conversation.history().len(),
             crate::brain::conversation::MAX_HISTORY
         );
+    }
+
+    struct IdleFakeSource {
+        polls: Arc<AtomicUsize>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl FrameSource for IdleFakeSource {
+        fn backend(&self) -> CaptureBackendKind {
+            CaptureBackendKind::X11
+        }
+
+        fn monitors(&self) -> Vec<MonitorInfo> {
+            vec![MonitorInfo::new(
+                0,
+                "primary",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+                true,
+            )]
+        }
+
+        fn poll_frame(&mut self, _timeout: Duration) -> Result<FramePoll, CaptureError> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.stopped.load(Ordering::SeqCst) {
+                Err(CaptureError::Stopped)
+            } else {
+                Ok(FramePoll::NoNewFrame)
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn pump_engine(
+        engine: &mut Engine,
+        rx: &Receiver<EngineUpdate>,
+        timeout: Duration,
+        mut done: impl FnMut(&[EngineUpdate]) -> bool,
+    ) -> Vec<EngineUpdate> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            engine.tick();
+            seen.extend(drain(rx));
+            if done(&seen) || Instant::now() >= deadline {
+                return seen;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn observation_runs_only_in_active_states_and_stops_when_interrupted() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let connector: Connector = {
+            let starts = Arc::clone(&starts);
+            let polls = Arc::clone(&polls);
+            let stopped = Arc::clone(&stopped);
+            Arc::new(move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                stopped.store(false, Ordering::SeqCst);
+                Ok(Box::new(IdleFakeSource {
+                    polls: Arc::clone(&polls),
+                    stopped: Arc::clone(&stopped),
+                }))
+            })
+        };
+        let vision =
+            VisionService::with_connector(VisionConfig::default().observation_config(), connector);
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::with_vision(
+            move |update| {
+                let _ = tx.send(update);
+            },
+            AudioLevel::new(),
+            vision,
+        );
+
+        thread::sleep(Duration::from_millis(60));
+        engine.tick();
+        let updates = drain(&rx);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert!(!updates
+            .iter()
+            .any(|update| matches!(update, EngineUpdate::Vision(status) if status.active)));
+
+        engine
+            .machine
+            .begin_processing("Observe the active desktop")
+            .unwrap();
+        let active_updates = pump_engine(&mut engine, &rx, Duration::from_secs(2), |updates| {
+            updates
+                .iter()
+                .any(|update| matches!(update, EngineUpdate::Vision(status) if status.active))
+                && polls.load(Ordering::SeqCst) >= 1
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(active_updates
+            .iter()
+            .any(|update| matches!(update, EngineUpdate::Vision(status) if status.active)));
+
+        engine.machine.stop().unwrap();
+        let stopped_updates = pump_engine(&mut engine, &rx, Duration::from_secs(2), |updates| {
+            updates
+                .iter()
+                .any(|update| matches!(update, EngineUpdate::Vision(status) if !status.active))
+        });
+        assert!(stopped_updates
+            .iter()
+            .any(|update| matches!(update, EngineUpdate::Vision(status) if !status.active)));
+        let polls_after_stop = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(100));
+        engine.tick();
+        let _ = drain(&rx);
+        assert_eq!(polls.load(Ordering::SeqCst), polls_after_stop);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        engine.vision.shutdown();
+    }
+
+    #[test]
+    fn vision_service_mode_matches_configuration() {
+        let config = VisionConfig {
+            mode: PreprocessMode::LowResource,
+            ..VisionConfig::default()
+        };
+        let (tx, _rx) = mpsc::channel();
+        let engine = Engine::new(
+            move |update| {
+                let _ = tx.send(update);
+            },
+            AudioLevel::new(),
+            config,
+        );
+        assert_eq!(engine.vision.mode(), PreprocessMode::LowResource);
     }
 }

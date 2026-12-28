@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::safety::emergency_stop::{clamp_interval_ms, DEFAULT_DOUBLE_ESCAPE_MS};
+use crate::vision::observation::ObservationConfig;
+use crate::vision::preprocess::PreprocessMode;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -66,12 +68,49 @@ impl EmergencyStopConfig {
     }
 }
 
+/// Local screen observation settings. Queue bounds default to the selected
+/// mode's safe memory budget and may be tightened explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    pub mode: PreprocessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            mode: PreprocessMode::Balanced,
+            max_frames: None,
+            max_bytes: None,
+        }
+    }
+}
+
+impl VisionConfig {
+    /// Resolve the complete observation pipeline configuration.
+    pub fn observation_config(&self) -> ObservationConfig {
+        let mut config = ObservationConfig::for_mode(self.mode);
+        if let Some(max_frames) = self.max_frames {
+            config.max_frames = max_frames;
+        }
+        if let Some(max_bytes) = self.max_bytes {
+            config.max_bytes = max_bytes;
+        }
+        config
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub window: WindowConfig,
     pub emergency_stop: EmergencyStopConfig,
+    pub vision: VisionConfig,
 }
 
 impl Default for AppConfig {
@@ -80,6 +119,7 @@ impl Default for AppConfig {
             schema_version: SCHEMA_VERSION,
             window: WindowConfig::default(),
             emergency_stop: EmergencyStopConfig::default(),
+            vision: VisionConfig::default(),
         }
     }
 }
@@ -160,6 +200,12 @@ impl ConfigStore {
                     return Err(ConfigError::UnsupportedSchema {
                         found: config.schema_version,
                         supported: SCHEMA_VERSION,
+                    });
+                }
+                if let Err(message) = config.vision.observation_config().validate() {
+                    return Err(ConfigError::Parse {
+                        path: path.clone(),
+                        message: format!("invalid vision configuration: {message}"),
                     });
                 }
                 config
@@ -397,6 +443,64 @@ mod tests {
 
         let loaded = ConfigStore::load(path.clone()).unwrap();
         assert_eq!(loaded.config().emergency_stop.double_escape_ms, 420);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn vision_defaults_to_balanced_mode() {
+        let config = VisionConfig::default();
+        assert_eq!(config.mode, PreprocessMode::Balanced);
+        assert_eq!(config.max_frames, None);
+        assert_eq!(config.max_bytes, None);
+        let observation = config.observation_config();
+        assert_eq!(observation.mode, PreprocessMode::Balanced);
+        assert!(observation.validate().is_ok());
+    }
+
+    #[test]
+    fn vision_settings_roundtrip_and_apply_bounds() {
+        let path = temp_path("vision-roundtrip");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        store.config_mut().vision = VisionConfig {
+            mode: PreprocessMode::HighDetail,
+            max_frames: Some(3),
+            max_bytes: Some(1024 * 1024),
+        };
+        store.save().unwrap();
+
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        let vision = &loaded.config().vision;
+        assert_eq!(vision.mode, PreprocessMode::HighDetail);
+        assert_eq!(vision.max_frames, Some(3));
+        assert_eq!(vision.max_bytes, Some(1024 * 1024));
+        let observation = vision.observation_config();
+        assert_eq!(observation.max_frames, 3);
+        assert_eq!(observation.max_bytes, 1024 * 1024);
+        assert_eq!(observation.preprocess.max_edge, 2560);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_vision_settings_are_reported_and_fall_back() {
+        let path = temp_path("vision-invalid");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "vision": {"mode": "low_resource", "max_frames": 0}}"#,
+        )
+        .unwrap();
+
+        let (store, error) = ConfigStore::load_or_default(path.clone());
+        assert!(matches!(error, Some(ConfigError::Parse { .. })));
+        assert_eq!(store.config(), &AppConfig::default());
+
+        fs::write(
+            &path,
+            r#"{"schema_version": 1, "vision": {"mode": "cinema"}}"#,
+        )
+        .unwrap();
+        let (_, error) = ConfigStore::load_or_default(path.clone());
+        assert!(matches!(error, Some(ConfigError::Parse { .. })));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
