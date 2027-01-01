@@ -9,6 +9,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::app::events::ScreenAnnotation;
 use crate::control::action::{
     ClickCount, DesktopAction, Key, KeyChord, Modifiers, MouseButton, NamedKey,
 };
@@ -19,23 +20,62 @@ pub const MAX_PLAN_STEP_CHARS: usize = 200;
 pub const MAX_PROMPT_CHARS: usize = 500;
 pub const MAX_SUMMARY_CHARS: usize = 500;
 pub const MAX_SPEAK_CHARS: usize = 500;
+pub const MAX_ANNOTATIONS: usize = 16;
+pub const MAX_ANNOTATION_LABEL_CHARS: usize = 120;
+pub const DEFAULT_ANNOTATION_MS: u64 = 4_000;
+pub const MIN_ANNOTATION_MS: u64 = 500;
+pub const MAX_ANNOTATION_MS: u64 = 30_000;
 
 /// Typed action available to the agent. Every desktop action maps to a
 /// validated [`DesktopAction`] and passes through the central executor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
     ObserveScreen,
-    MoveMouse { x: i32, y: i32 },
-    Click { x: i32, y: i32, button: MouseButton },
-    DoubleClick { x: i32, y: i32 },
-    RightClick { x: i32, y: i32 },
-    Scroll { delta_x: i32, delta_y: i32 },
-    TypeText { text: String },
-    PressKey { key: Key, modifiers: Modifiers },
-    Wait { milliseconds: u64 },
-    RequestConfirmation { prompt: String },
-    Speak { text: String },
-    CompleteTask { summary: String, evidence: String },
+    MoveMouse {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+    },
+    RightClick {
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        delta_x: i32,
+        delta_y: i32,
+    },
+    TypeText {
+        text: String,
+    },
+    PressKey {
+        key: Key,
+        modifiers: Modifiers,
+    },
+    Wait {
+        milliseconds: u64,
+    },
+    RequestConfirmation {
+        prompt: String,
+    },
+    Annotate {
+        annotations: Vec<ScreenAnnotation>,
+        duration_ms: u64,
+    },
+    Speak {
+        text: String,
+    },
+    CompleteTask {
+        summary: String,
+        evidence: String,
+    },
 }
 
 impl AgentAction {
@@ -51,6 +91,7 @@ impl AgentAction {
             Self::PressKey { .. } => "press_key",
             Self::Wait { .. } => "wait",
             Self::RequestConfirmation { .. } => "request_confirmation",
+            Self::Annotate { .. } => "annotate",
             Self::Speak { .. } => "speak",
             Self::CompleteTask { .. } => "complete_task",
         }
@@ -96,6 +137,7 @@ impl AgentAction {
             }),
             Self::ObserveScreen
             | Self::RequestConfirmation { .. }
+            | Self::Annotate { .. }
             | Self::Speak { .. }
             | Self::CompleteTask { .. } => None,
         }
@@ -135,6 +177,27 @@ impl AgentAction {
                 }
                 if evidence.trim().is_empty() {
                     return Err("complete_task requires verification evidence".to_string());
+                }
+            }
+            Self::Annotate {
+                annotations,
+                duration_ms,
+            } => {
+                if annotations.is_empty() {
+                    return Err("annotate requires at least one annotation".to_string());
+                }
+                if annotations.len() > MAX_ANNOTATIONS {
+                    return Err(format!(
+                        "annotate accepts at most {MAX_ANNOTATIONS} annotations"
+                    ));
+                }
+                if !(MIN_ANNOTATION_MS..=MAX_ANNOTATION_MS).contains(duration_ms) {
+                    return Err(format!(
+                        "annotate duration_ms must be between {MIN_ANNOTATION_MS} and {MAX_ANNOTATION_MS}"
+                    ));
+                }
+                for annotation in annotations {
+                    validate_annotation(annotation)?;
                 }
             }
             Self::ObserveScreen
@@ -249,8 +312,50 @@ impl fmt::Display for AgentAction {
                 write!(f, "Speak \"{preview}\"")
             }
             Self::CompleteTask { summary, .. } => write!(f, "Complete: {summary}"),
+            Self::Annotate { annotations, .. } => {
+                write!(f, "Annotate screen ({} item(s))", annotations.len())
+            }
         }
     }
+}
+
+fn validate_annotation(annotation: &ScreenAnnotation) -> Result<(), String> {
+    match annotation {
+        ScreenAnnotation::Circle { radius, label, .. } => {
+            if *radius == 0 || *radius > 10_000 {
+                return Err("annotation circle radius must be between 1 and 10000".to_string());
+            }
+            validate_label(label.as_deref())?;
+        }
+        ScreenAnnotation::Arrow { label, .. } => validate_label(label.as_deref())?,
+        ScreenAnnotation::Region {
+            width,
+            height,
+            label,
+            ..
+        } => {
+            if *width == 0 || *height == 0 || *width > 100_000 || *height > 100_000 {
+                return Err(
+                    "annotation region width and height must be between 1 and 100000".to_string(),
+                );
+            }
+            validate_label(label.as_deref())?;
+        }
+        ScreenAnnotation::Label { text, .. } => {
+            if text.trim().is_empty() {
+                return Err("annotation label requires non-empty text".to_string());
+            }
+        }
+        ScreenAnnotation::Click { label, .. } => validate_label(label.as_deref())?,
+    }
+    Ok(())
+}
+
+fn validate_label(label: Option<&str>) -> Result<(), String> {
+    if label.is_some_and(|label| label.trim().is_empty()) {
+        return Err("annotation labels must not be empty when provided".to_string());
+    }
+    Ok(())
 }
 
 fn action_key_label(modifiers: Modifiers, key: Key) -> String {
@@ -348,6 +453,38 @@ struct RawAction {
     summary: Option<String>,
     #[serde(default)]
     evidence: Option<String>,
+    #[serde(default)]
+    annotations: Option<Vec<RawAnnotation>>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAnnotation {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    from_x: Option<i32>,
+    #[serde(default)]
+    from_y: Option<i32>,
+    #[serde(default)]
+    to_x: Option<i32>,
+    #[serde(default)]
+    to_y: Option<i32>,
+    #[serde(default)]
+    radius: Option<u32>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn extract_json_object(text: &str) -> &str {
@@ -514,6 +651,78 @@ fn required_coordinate(raw: &RawAction, name: &str, value: Option<i32>) -> Resul
     })
 }
 
+fn annotation_label(raw: &RawAnnotation) -> Option<String> {
+    raw.label
+        .as_deref()
+        .map(|label| truncate_chars(label, MAX_ANNOTATION_LABEL_CHARS))
+        .filter(|label| !label.is_empty())
+}
+
+fn parse_annotation(raw: RawAnnotation) -> Result<ScreenAnnotation, PlanError> {
+    let kind = raw.kind.trim().to_ascii_lowercase();
+    let annotation = match kind.as_str() {
+        "circle" | "highlight_circle" => ScreenAnnotation::Circle {
+            x: required_raw_coordinate(&kind, "x", raw.x)?,
+            y: required_raw_coordinate(&kind, "y", raw.y)?,
+            radius: raw.radius.ok_or_else(|| {
+                PlanError::InvalidAction("circle annotation requires radius".to_string())
+            })?,
+            label: annotation_label(&raw),
+        },
+        "arrow" => ScreenAnnotation::Arrow {
+            from_x: required_raw_coordinate(&kind, "from_x", raw.from_x)?,
+            from_y: required_raw_coordinate(&kind, "from_y", raw.from_y)?,
+            to_x: required_raw_coordinate(&kind, "to_x", raw.to_x)?,
+            to_y: required_raw_coordinate(&kind, "to_y", raw.to_y)?,
+            label: annotation_label(&raw),
+        },
+        "region" | "highlight" | "highlight_region" => ScreenAnnotation::Region {
+            x: required_raw_coordinate(&kind, "x", raw.x)?,
+            y: required_raw_coordinate(&kind, "y", raw.y)?,
+            width: raw.width.ok_or_else(|| {
+                PlanError::InvalidAction("region annotation requires width".to_string())
+            })?,
+            height: raw.height.ok_or_else(|| {
+                PlanError::InvalidAction("region annotation requires height".to_string())
+            })?,
+            label: annotation_label(&raw),
+        },
+        "label" | "text" => ScreenAnnotation::Label {
+            x: required_raw_coordinate(&kind, "x", raw.x)?,
+            y: required_raw_coordinate(&kind, "y", raw.y)?,
+            text: truncate_chars(
+                raw.text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        PlanError::InvalidAction("label annotation requires text".to_string())
+                    })?,
+                MAX_ANNOTATION_LABEL_CHARS,
+            ),
+        },
+        "click" | "click_point" | "click_position" => ScreenAnnotation::Click {
+            x: required_raw_coordinate(&kind, "x", raw.x)?,
+            y: required_raw_coordinate(&kind, "y", raw.y)?,
+            label: annotation_label(&raw),
+        },
+        other => {
+            return Err(PlanError::InvalidAction(format!(
+                "unknown annotation type `{other}`"
+            )))
+        }
+    };
+    validate_annotation(&annotation).map_err(PlanError::InvalidAction)?;
+    Ok(annotation)
+}
+
+fn required_raw_coordinate(kind: &str, name: &str, value: Option<i32>) -> Result<i32, PlanError> {
+    value.ok_or_else(|| {
+        PlanError::InvalidAction(format!(
+            "{kind} annotation requires integer coordinate `{name}`"
+        ))
+    })
+}
+
 fn parse_action(raw: RawAction) -> Result<AgentAction, PlanError> {
     let kind = raw.kind.trim().to_ascii_lowercase();
     let action = match kind.as_str() {
@@ -581,6 +790,20 @@ fn parse_action(raw: RawAction) -> Result<AgentAction, PlanError> {
                 MAX_SPEAK_CHARS,
             ),
         },
+        "annotate" | "annotate_screen" => {
+            let annotations = raw
+                .annotations
+                .ok_or_else(|| {
+                    PlanError::InvalidAction("annotate requires an annotations array".to_string())
+                })?
+                .into_iter()
+                .map(parse_annotation)
+                .collect::<Result<Vec<_>, _>>()?;
+            AgentAction::Annotate {
+                annotations,
+                duration_ms: raw.duration_ms.unwrap_or(DEFAULT_ANNOTATION_MS),
+            }
+        }
         "complete_task" | "complete" | "finish" => AgentAction::CompleteTask {
             summary: truncate_chars(
                 &raw.summary
@@ -661,6 +884,28 @@ pub fn parse_verification_response(text: &str) -> Result<VerificationResponse, P
 }
 
 pub fn planner_response_schema() -> Value {
+    let annotation = json!({
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": ["circle", "arrow", "region", "label", "click"]
+            },
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "from_x": {"type": "integer"},
+            "from_y": {"type": "integer"},
+            "to_x": {"type": "integer"},
+            "to_y": {"type": "integer"},
+            "radius": {"type": "integer"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "text": {"type": "string"},
+            "label": {"type": "string"}
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
     json!({
         "type": "object",
         "properties": {
@@ -682,6 +927,7 @@ pub fn planner_response_schema() -> Value {
                             "press_key",
                             "wait",
                             "request_confirmation",
+                            "annotate",
                             "speak",
                             "complete_task"
                         ]
@@ -703,7 +949,13 @@ pub fn planner_response_schema() -> Value {
                     "milliseconds": {"type": "integer"},
                     "prompt": {"type": "string"},
                     "summary": {"type": "string"},
-                    "evidence": {"type": "string"}
+                    "evidence": {"type": "string"},
+                    "duration_ms": {"type": "integer"},
+                    "annotations": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": annotation
+                    }
                 },
                 "required": ["type"],
                 "additionalProperties": false
@@ -879,6 +1131,60 @@ mod tests {
         }
         .sensitive_reason()
         .is_some());
+    }
+
+    #[test]
+    fn parses_visual_annotation_actions_and_enforces_bounds() {
+        let json = r#"{
+            "thought":"explain",
+            "plan":["point out the save button"],
+            "action":{
+                "type":"annotate",
+                "duration_ms":3000,
+                "annotations":[
+                    {"type":"circle","x":120,"y":80,"radius":30,"label":"Save"},
+                    {"type":"arrow","from_x":10,"from_y":10,"to_x":100,"to_y":100},
+                    {"type":"region","x":80,"y":60,"width":120,"height":40},
+                    {"type":"label","x":20,"y":30,"text":"Menu"},
+                    {"type":"click","x":200,"y":150,"label":"Click target"}
+                ]
+            }
+        }"#;
+        let parsed = parse_planner_response(json).unwrap();
+        let AgentAction::Annotate {
+            annotations,
+            duration_ms,
+        } = parsed.action
+        else {
+            panic!("expected annotate action");
+        };
+        assert_eq!(duration_ms, 3000);
+        assert_eq!(annotations.len(), 5);
+        assert!(matches!(
+            &annotations[0],
+            ScreenAnnotation::Circle { radius: 30, .. }
+        ));
+        assert!(matches!(
+            &annotations[4],
+            ScreenAnnotation::Click { x: 200, y: 150, .. }
+        ));
+
+        for invalid in [
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[]}}"#,
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[{"type":"circle","x":1,"y":2}]}}"#,
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[{"type":"region","x":1,"y":2,"width":0,"height":5}]}}"#,
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[{"type":"bogus","x":1,"y":2}]}}"#,
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[{"type":"click","x":1,"y":2}],"duration_ms":999999}}"#,
+            r#"{"thought":"x","plan":[],"action":{"type":"annotate","annotations":[{"type":"label","x":1,"y":2,"text":"  "}]}}"#,
+        ] {
+            assert!(parse_planner_response(invalid).is_err(), "{invalid}");
+        }
+        let schema = planner_response_schema();
+        assert!(schema["properties"]["action"]["properties"]["type"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "annotate"));
     }
 
     #[test]

@@ -382,6 +382,19 @@ button.send-button:disabled {
     background-color: rgba(255, 255, 255, 0.07);
     min-height: 1px;
 }
+
+/* ---------- Screen annotations ---------- */
+
+window.annotation-overlay {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.privacy-note {
+    color: #8d98a8;
+    font-size: 10px;
+}
 "#;
 
 /// Install the ENAM stylesheet for the default display.

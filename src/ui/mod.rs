@@ -7,6 +7,7 @@ use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::prelude::*;
 
+pub mod annotation;
 pub mod panel;
 pub mod pill;
 pub mod theme;
@@ -15,6 +16,7 @@ pub mod window;
 
 pub use window::run_application;
 
+use crate::app::config::{PermissionConfig, PrivacyConfig};
 use crate::app::events::UiCommand;
 
 /// Callback used by widgets to send typed commands to the application engine.
@@ -23,6 +25,8 @@ pub type CommandSink = Rc<dyn Fn(UiCommand)>;
 pub type ToggleExpand = Rc<dyn Fn()>;
 /// Callback used to close the main window and shut the application down cleanly.
 pub type QuitApp = Rc<dyn Fn()>;
+/// Callback persisting updated permission and privacy controls.
+pub type SettingsChanged = Rc<dyn Fn(PermissionConfig, PrivacyConfig)>;
 
 /// Shared push-to-talk state used by microphone buttons and the window-wide
 /// release observer. A press starts capture and release ends it, even if the

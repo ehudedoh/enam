@@ -8,13 +8,14 @@ use gtk4 as gtk;
 use gtk4::pango;
 use gtk4::prelude::*;
 
+use crate::app::config::{PermissionConfig, PrivacyConfig};
 use crate::app::events::{ChatMessage, ProviderStatus, Role, UiCommand};
 use crate::app::state::{AgentState, ConfirmationKind, Snapshot};
-use crate::ui::{CommandSink, PushToTalk, QuitApp, ToggleExpand};
+use crate::ui::{CommandSink, PushToTalk, QuitApp, SettingsChanged, ToggleExpand};
 use crate::vision::runtime::VisionStatus;
 
 pub const PANEL_WIDTH: i32 = 390;
-pub const PANEL_HEIGHT: i32 = 520;
+pub const PANEL_HEIGHT: i32 = 590;
 const MAX_DISPLAYED_MESSAGES: usize = 200;
 
 fn small_text_button(
@@ -57,7 +58,15 @@ pub struct ExpandedPanel {
 }
 
 impl ExpandedPanel {
-    pub fn new(send: CommandSink, collapse: ToggleExpand, quit: QuitApp, ptt: PushToTalk) -> Self {
+    pub fn new(
+        send: CommandSink,
+        collapse: ToggleExpand,
+        quit: QuitApp,
+        ptt: PushToTalk,
+        permissions: PermissionConfig,
+        privacy: PrivacyConfig,
+        on_settings: SettingsChanged,
+    ) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.set_css_classes(&["panel-surface"]);
         root.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
@@ -112,6 +121,117 @@ impl ExpandedPanel {
         vision_label.set_ellipsize(pango::EllipsizeMode::End);
         vision_label.set_tooltip_text(Some("Status of local screen observation"));
         root.append(&vision_label);
+
+        // ---------- Permissions & privacy controls ----------
+        let settings_caption = gtk::Label::new(Some("PERMISSIONS & PRIVACY"));
+        settings_caption.set_css_classes(&["task-caption"]);
+        settings_caption.set_xalign(0.0);
+        let settings_grid = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let permission_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let pointer_check = gtk::CheckButton::with_label("Pointer");
+        let keyboard_check = gtk::CheckButton::with_label("Keyboard");
+        let text_check = gtk::CheckButton::with_label("Text");
+        pointer_check.set_active(permissions.pointer);
+        keyboard_check.set_active(permissions.keyboard);
+        text_check.set_active(permissions.text_entry);
+        pointer_check.set_tooltip_text(Some(
+            "Allow automated pointer movement, clicks and scrolling",
+        ));
+        keyboard_check.set_tooltip_text(Some("Allow automated key presses and shortcuts"));
+        text_check.set_tooltip_text(Some("Allow automated text entry"));
+        permission_row.append(&pointer_check);
+        permission_row.append(&keyboard_check);
+        permission_row.append(&text_check);
+
+        let privacy_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let cloud_check = gtk::CheckButton::with_label("Allow cloud screenshots");
+        cloud_check.set_active(privacy.allow_cloud_vision);
+        cloud_check.set_tooltip_text(Some(
+            "When enabled, captured screenshots may be sent to a cloud provider such as Gemini. Local Ollama and audio transcription never leave this computer.",
+        ));
+        privacy_row.append(&cloud_check);
+        let privacy_note = gtk::Label::new(Some(
+            "Audio and screen capture stay local unless cloud screenshots are enabled.",
+        ));
+        privacy_note.set_css_classes(&["privacy-note"]);
+        privacy_note.set_wrap(true);
+        privacy_note.set_xalign(0.0);
+        privacy_note.set_max_width_chars(48);
+        settings_grid.append(&permission_row);
+        settings_grid.append(&privacy_row);
+        settings_grid.append(&privacy_note);
+        root.append(&settings_caption);
+        root.append(&settings_grid);
+
+        let settings_state = Rc::new(RefCell::new((permissions, privacy)));
+        {
+            let state = Rc::clone(&settings_state);
+            let send = Rc::clone(&send);
+            let on_settings = Rc::clone(&on_settings);
+            pointer_check.connect_toggled(move |button| {
+                let (permissions, privacy) = {
+                    let mut state = state.borrow_mut();
+                    state.0.pointer = button.is_active();
+                    (state.0.clone(), state.1.clone())
+                };
+                send(UiCommand::SetPermissions {
+                    pointer: permissions.pointer,
+                    keyboard: permissions.keyboard,
+                    text_entry: permissions.text_entry,
+                });
+                on_settings(permissions, privacy);
+            });
+        }
+        {
+            let state = Rc::clone(&settings_state);
+            let send = Rc::clone(&send);
+            let on_settings = Rc::clone(&on_settings);
+            keyboard_check.connect_toggled(move |button| {
+                let (permissions, privacy) = {
+                    let mut state = state.borrow_mut();
+                    state.0.keyboard = button.is_active();
+                    (state.0.clone(), state.1.clone())
+                };
+                send(UiCommand::SetPermissions {
+                    pointer: permissions.pointer,
+                    keyboard: permissions.keyboard,
+                    text_entry: permissions.text_entry,
+                });
+                on_settings(permissions, privacy);
+            });
+        }
+        {
+            let state = Rc::clone(&settings_state);
+            let send = Rc::clone(&send);
+            let on_settings = Rc::clone(&on_settings);
+            text_check.connect_toggled(move |button| {
+                let (permissions, privacy) = {
+                    let mut state = state.borrow_mut();
+                    state.0.text_entry = button.is_active();
+                    (state.0.clone(), state.1.clone())
+                };
+                send(UiCommand::SetPermissions {
+                    pointer: permissions.pointer,
+                    keyboard: permissions.keyboard,
+                    text_entry: permissions.text_entry,
+                });
+                on_settings(permissions, privacy);
+            });
+        }
+        {
+            let state = Rc::clone(&settings_state);
+            let send = Rc::clone(&send);
+            let on_settings = Rc::clone(&on_settings);
+            cloud_check.connect_toggled(move |button| {
+                let (permissions, privacy) = {
+                    let mut state = state.borrow_mut();
+                    state.1.allow_cloud_vision = button.is_active();
+                    (state.0.clone(), state.1.clone())
+                };
+                send(UiCommand::SetCloudVision(privacy.allow_cloud_vision));
+                on_settings(permissions, privacy);
+            });
+        }
 
         // ---------- Conversation ----------
         let list = gtk::ListBox::new();

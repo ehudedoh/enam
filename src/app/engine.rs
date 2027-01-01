@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::app::config::{AudioConfig, VisionConfig};
+use crate::app::config::{AudioConfig, PermissionConfig, PrivacyConfig, VisionConfig};
 use crate::app::events::{ChatMessage, EngineUpdate, ProviderStatus, UiCommand};
 use crate::app::state::{AgentState, ConfirmationKind, StateMachine};
 use crate::audio::{
@@ -25,6 +25,7 @@ use crate::brain::agent::{
 use crate::brain::conversation::Conversation;
 use crate::brain::provider::{provider_status, resolve_provider, AiProvider, ProviderConfig};
 use crate::control::cancellation::CancellationToken;
+use crate::control::permissions::PermissionSet;
 use crate::vision::runtime::{should_observe, VisionService, VisionStatus};
 
 /// Bounded command queue between the UI and the engine.
@@ -62,6 +63,24 @@ impl EngineHandle {
         audio: AudioConfig,
         provider: ProviderConfig,
     ) -> Result<Self> {
+        Self::spawn_with_settings(
+            vision,
+            audio,
+            provider,
+            PermissionConfig::default(),
+            PrivacyConfig::default(),
+        )
+    }
+
+    /// Spawn the engine with configured permissions and privacy controls in
+    /// addition to audio, vision and provider settings.
+    pub fn spawn_with_settings(
+        vision: VisionConfig,
+        audio: AudioConfig,
+        provider: ProviderConfig,
+        permissions: PermissionConfig,
+        privacy: PrivacyConfig,
+    ) -> Result<Self> {
         let (update_tx, update_rx) = async_channel::bounded::<EngineUpdate>(UPDATE_QUEUE_BOUND);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_QUEUE_BOUND);
         let level = AudioLevel::new();
@@ -77,6 +96,8 @@ impl EngineHandle {
                 };
                 let mut engine =
                     Engine::new_with_provider(updates, engine_level, vision, audio, provider);
+                engine.permissions = permissions.to_set();
+                engine.cloud_vision_allowed = privacy.allow_cloud_vision;
                 engine.emit_initial();
                 engine.run(cmd_rx);
             })
@@ -159,6 +180,9 @@ pub struct Engine {
     vision: VisionService,
     provider_config: ProviderConfig,
     provider: Option<Arc<dyn AiProvider>>,
+    permissions: PermissionSet,
+    cloud_vision_allowed: bool,
+    annotations_visible: bool,
     executor_factory: ExecutorFactory,
     active_run: Option<ActiveRun>,
     stale_workers: Vec<JoinHandle<()>>,
@@ -272,6 +296,9 @@ impl Engine {
             vision,
             provider_config,
             provider,
+            permissions: PermissionSet::all(),
+            cloud_vision_allowed: true,
+            annotations_visible: false,
             executor_factory: crate::brain::agent::system_executor_factory(),
             active_run: None,
             stale_workers: Vec::new(),
@@ -338,6 +365,12 @@ impl Engine {
             UiCommand::Confirm => self.confirm(),
             UiCommand::Reject => self.reject(),
             UiCommand::Dismiss => self.dismiss(),
+            UiCommand::SetPermissions {
+                pointer,
+                keyboard,
+                text_entry,
+            } => self.set_permissions(pointer, keyboard, text_entry),
+            UiCommand::SetCloudVision(allowed) => self.set_cloud_vision(allowed),
             UiCommand::Shutdown => return false,
         }
         // Never leave screen capture running after a command moved the
@@ -451,6 +484,7 @@ impl Engine {
 
     fn start_agent(&mut self, task: &str, correction: Option<String>) {
         self.cancel_active_run();
+        self.clear_annotations();
         let provider = match self.ensure_provider() {
             Ok(provider) => provider,
             Err(message) => {
@@ -481,6 +515,8 @@ impl Engine {
             observation,
             cancel: cancel.clone(),
             executor_factory: self.executor_factory.clone(),
+            permissions: self.permissions,
+            cloud_vision_allowed: self.cloud_vision_allowed,
         };
         let worker = thread::Builder::new()
             .name("enam-agent".to_string())
@@ -557,6 +593,21 @@ impl Engine {
                 {
                     self.publish_snapshot();
                     self.sync_vision(true);
+                }
+            }
+            AgentEventKind::Annotate {
+                annotations,
+                duration_ms,
+            } => {
+                if matches!(
+                    self.machine.state(),
+                    AgentState::Processing | AgentState::Observing | AgentState::Acting
+                ) {
+                    self.annotations_visible = true;
+                    self.send(EngineUpdate::Annotations {
+                        annotations,
+                        duration_ms,
+                    });
                 }
             }
             AgentEventKind::Speak { text } => {
@@ -772,6 +823,7 @@ impl Engine {
     }
 
     fn stop(&mut self) {
+        self.clear_annotations();
         let was_speaking = self.speech.is_speaking();
         self.speech.stop();
         if !self.machine.snapshot().can_stop() {
@@ -791,6 +843,7 @@ impl Engine {
     }
 
     fn take_over(&mut self) {
+        self.clear_annotations();
         self.speech.stop();
         match self.machine.take_over() {
             Ok(_) => {
@@ -867,6 +920,7 @@ impl Engine {
     }
 
     fn cancel(&mut self) {
+        self.clear_annotations();
         if self.machine.state() != AgentState::Interrupted {
             return;
         }
@@ -920,6 +974,7 @@ impl Engine {
     }
 
     fn dismiss(&mut self) {
+        self.clear_annotations();
         self.cancel_active_run();
         self.speech.stop();
         if matches!(
@@ -929,6 +984,61 @@ impl Engine {
         {
             self.publish_snapshot();
         }
+    }
+
+    fn settings_changed_during_run(&mut self) {
+        if self.active_run.is_some() {
+            self.cancel_active_run();
+            if self.machine.stop().is_ok() {
+                self.publish_snapshot();
+            }
+        }
+    }
+
+    fn set_permissions(&mut self, pointer: bool, keyboard: bool, text_entry: bool) {
+        let permissions = PermissionSet::none()
+            .pointer(pointer)
+            .keyboard(keyboard)
+            .text_entry(text_entry);
+        if permissions == self.permissions {
+            return;
+        }
+        self.permissions = permissions;
+        self.settings_changed_during_run();
+        self.system_message(format!(
+            "Desktop permissions updated: pointer {}, keyboard {}, text entry {}.",
+            if pointer { "on" } else { "off" },
+            if keyboard { "on" } else { "off" },
+            if text_entry { "on" } else { "off" },
+        ));
+    }
+
+    fn set_cloud_vision(&mut self, allowed: bool) {
+        if allowed == self.cloud_vision_allowed {
+            return;
+        }
+        self.cloud_vision_allowed = allowed;
+        self.settings_changed_during_run();
+        if allowed {
+            self.system_message(
+                "Cloud screenshots enabled: captured screens may now be sent to the configured cloud provider.",
+            );
+        } else {
+            self.system_message(
+                "Cloud screenshots disabled: screen images will stay on this computer.",
+            );
+        }
+    }
+
+    fn clear_annotations(&mut self) {
+        if !self.annotations_visible {
+            return;
+        }
+        self.annotations_visible = false;
+        self.send(EngineUpdate::Annotations {
+            annotations: Vec::new(),
+            duration_ms: 0,
+        });
     }
 
     fn report_error(&mut self, message: impl Into<String>) {
@@ -1869,6 +1979,80 @@ mod tests {
         assert!(updates.iter().any(|update| matches!(
             update,
             EngineUpdate::Snapshot(snapshot) if snapshot.state == AgentState::Completed
+        )));
+        engine.vision.shutdown();
+    }
+
+    #[test]
+    fn engine_applies_permission_and_privacy_settings_with_visible_feedback() {
+        let (mut engine, rx) = test_engine();
+        engine.handle_command(UiCommand::SetPermissions {
+            pointer: false,
+            keyboard: true,
+            text_entry: false,
+        });
+        assert_eq!(engine.permissions, PermissionSet::none().keyboard(true));
+        engine.handle_command(UiCommand::SetCloudVision(false));
+        assert!(!engine.cloud_vision_allowed);
+        let updates = drain(&rx);
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            EngineUpdate::Message(message)
+                if message.role == crate::app::events::Role::System
+                    && message.text.contains("pointer off")
+                    && message.text.contains("text entry off")
+        )));
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            EngineUpdate::Message(message)
+                if message.text.contains("Cloud screenshots disabled")
+        )));
+        engine.vision.shutdown();
+    }
+
+    #[test]
+    fn engine_emits_annotations_from_agent_and_clears_them_on_stop() {
+        let provider = ScriptProvider::new(
+            vec![
+                planner_step(json!({
+                    "type": "annotate",
+                    "duration_ms": 2500,
+                    "annotations": [
+                        {"type": "circle", "x": 20, "y": 20, "radius": 8, "label": "Here"},
+                        {"type": "click", "x": 30, "y": 30}
+                    ]
+                })),
+                planner_step(json!({
+                    "type": "complete_task",
+                    "summary": "Explained",
+                    "evidence": "Overlay visible"
+                })),
+                verification_step(true, "Explained", "Visible"),
+            ],
+            true,
+        );
+        let (mut engine, rx, _) = engine_with_provider(provider);
+        engine.emit_initial();
+        let _ = drain(&rx);
+        engine.handle_command(UiCommand::SubmitText("Explain the button".to_string()));
+        let updates = wait_engine(&mut engine, &rx, Duration::from_secs(3), |engine, _| {
+            engine.machine.state() == AgentState::Completed && engine.active_run.is_none()
+        });
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            EngineUpdate::Annotations { annotations, duration_ms }
+                if *duration_ms == 2500
+                    && annotations.len() == 2
+                    && matches!(
+                        &annotations[0],
+                        crate::app::events::ScreenAnnotation::Circle { x: 20, y: 20, radius: 8, .. }
+                    )
+        )));
+        engine.handle_command(UiCommand::Dismiss);
+        let cleared = drain(&rx);
+        assert!(cleared.iter().any(|update| matches!(
+            update,
+            EngineUpdate::Annotations { annotations, .. } if annotations.is_empty()
         )));
         engine.vision.shutdown();
     }

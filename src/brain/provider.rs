@@ -260,6 +260,11 @@ pub struct ProviderResponse {
 pub trait AiProvider: Send + Sync {
     fn status(&self) -> ProviderStatus;
     fn supports_vision(&self) -> bool;
+    /// Whether requests and images are transmitted to a remote cloud service.
+    /// Local providers keep all data on the machine.
+    fn is_cloud(&self) -> bool {
+        false
+    }
 
     /// Generate a complete response. Cancellation is propagated promptly even
     /// while the HTTP request is running in the background.
@@ -882,11 +887,15 @@ impl AiProvider for GeminiProvider {
     fn status(&self) -> ProviderStatus {
         ProviderStatus {
             available: true,
-            label: format!("Gemini · {} ({})", self.model, self.endpoint),
+            label: format!("Gemini (cloud) · {} ({})", self.model, self.endpoint),
         }
     }
 
     fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn is_cloud(&self) -> bool {
         true
     }
 

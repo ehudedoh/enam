@@ -39,6 +39,53 @@ impl ChatMessage {
     }
 }
 
+/// A temporary visual annotation expressed in absolute desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenAnnotation {
+    Circle {
+        x: i32,
+        y: i32,
+        radius: u32,
+        label: Option<String>,
+    },
+    Arrow {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        label: Option<String>,
+    },
+    Region {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        label: Option<String>,
+    },
+    Label {
+        x: i32,
+        y: i32,
+        text: String,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        label: Option<String>,
+    },
+}
+
+impl ScreenAnnotation {
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Circle { label, .. }
+            | Self::Arrow { label, .. }
+            | Self::Region { label, .. }
+            | Self::Click { label, .. } => label.as_deref(),
+            Self::Label { text, .. } => Some(text),
+        }
+    }
+}
+
 /// User actions emitted by the pill and expanded panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
@@ -62,6 +109,14 @@ pub enum UiCommand {
     Reject,
     /// Dismiss an error or completed result.
     Dismiss,
+    /// Update the desktop-control permissions used for validation.
+    SetPermissions {
+        pointer: bool,
+        keyboard: bool,
+        text_entry: bool,
+    },
+    /// Allow or deny transmitting captured screenshots to a cloud provider.
+    SetCloudVision(bool),
     /// Ask the engine thread to stop cleanly.
     Shutdown,
 }
@@ -89,6 +144,10 @@ pub enum EngineUpdate {
     Message(ChatMessage),
     Provider(ProviderStatus),
     Vision(VisionStatus),
+    Annotations {
+        annotations: Vec<ScreenAnnotation>,
+        duration_ms: u64,
+    },
 }
 
 #[cfg(test)]

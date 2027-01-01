@@ -21,6 +21,7 @@ use crate::app::events::{ChatMessage, EngineUpdate, UiCommand};
 use crate::app::state::{AgentState, Snapshot, StateMachine};
 use crate::platform::{self, x11, PlatformCapabilities, WindowBackend};
 use crate::safety::emergency_stop::DoubleEscape;
+use crate::ui::annotation::AnnotationOverlay;
 use crate::ui::panel::{ExpandedPanel, PANEL_HEIGHT, PANEL_WIDTH};
 use crate::ui::pill::{PillView, PILL_HEIGHT, PILL_WIDTH};
 use crate::ui::{theme, CommandSink, PushToTalk, QuitApp, ToggleExpand};
@@ -43,6 +44,8 @@ struct AppUi {
     escape_detector: RefCell<DoubleEscape>,
     /// Whether the physical Escape key is currently held (suppresses repeat).
     escape_held: Cell<bool>,
+    /// Temporary click-through screen annotations owned by the UI.
+    annotations: RefCell<AnnotationOverlay>,
 }
 
 impl AppUi {
@@ -83,6 +86,14 @@ impl AppUi {
             EngineUpdate::Message(message) => self.panel.append_message(&message),
             EngineUpdate::Provider(status) => self.panel.update_provider(&status),
             EngineUpdate::Vision(status) => self.panel.update_vision(&status),
+            EngineUpdate::Annotations {
+                annotations,
+                duration_ms,
+            } => {
+                self.annotations
+                    .borrow()
+                    .show(&self.window, &annotations, duration_ms);
+            }
         }
     }
 
@@ -217,6 +228,7 @@ impl AppUi {
     }
 
     fn handle_close(&self) {
+        self.annotations.borrow().clear();
         self.persist_position();
         self.shutdown_engine();
     }
@@ -239,8 +251,16 @@ fn build_window(
     let vision_config = store.borrow().config().vision.clone();
     let audio_config = store.borrow().config().audio.clone();
     let provider_config = store.borrow().config().provider.clone();
-    let mut engine = EngineHandle::spawn_configured(vision_config, audio_config, provider_config)
-        .context("cannot start the ENAM engine")?;
+    let permission_config = store.borrow().config().permissions.clone();
+    let privacy_config = store.borrow().config().privacy.clone();
+    let mut engine = EngineHandle::spawn_with_settings(
+        vision_config,
+        audio_config,
+        provider_config,
+        permission_config.clone(),
+        privacy_config.clone(),
+    )
+    .context("cannot start the ENAM engine")?;
     let updates = engine
         .take_updates()
         .context("engine update channel is unavailable")?;
@@ -293,11 +313,23 @@ fn build_window(
 
     let ptt = PushToTalk::new();
     let pill = PillView::new(Rc::clone(&send), Rc::clone(&toggle_click), ptt.clone());
+    let settings_store = Rc::clone(&store);
+    let on_settings: crate::ui::SettingsChanged = Rc::new(move |permissions, privacy| {
+        let mut store = settings_store.borrow_mut();
+        store.set_permissions(permissions);
+        store.set_privacy(privacy);
+        if let Err(err) = store.save() {
+            eprintln!("ENAM: could not save permission/privacy settings: {err}");
+        }
+    });
     let panel = ExpandedPanel::new(
         Rc::clone(&send),
         Rc::clone(&toggle_click),
         quit,
         ptt.clone(),
+        permission_config,
+        privacy_config,
+        on_settings,
     );
     window.set_child(Some(&pill.root));
     window.set_default_size(PILL_WIDTH, PILL_HEIGHT);
@@ -319,6 +351,7 @@ fn build_window(
         engine: RefCell::new(Some(engine)),
         escape_detector: RefCell::new(DoubleEscape::new(escape_interval)),
         escape_held: Cell::new(false),
+        annotations: RefCell::new(AnnotationOverlay::new()),
     });
 
     {

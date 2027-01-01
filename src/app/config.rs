@@ -17,6 +17,7 @@ use crate::audio::model::WhisperModelSize;
 use crate::audio::stt::SttConfig;
 use crate::audio::vad::VadConfig;
 use crate::brain::provider::ProviderConfig;
+use crate::control::permissions::PermissionSet;
 use crate::safety::emergency_stop::{clamp_interval_ms, DEFAULT_DOUBLE_ESCAPE_MS};
 use crate::vision::observation::ObservationConfig;
 use crate::vision::preprocess::PreprocessMode;
@@ -186,6 +187,53 @@ impl AudioConfig {
     }
 }
 
+/// Persistent desktop-control permissions. The executor enforces these
+/// before any real input backend can generate events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionConfig {
+    pub pointer: bool,
+    pub keyboard: bool,
+    pub text_entry: bool,
+}
+
+impl Default for PermissionConfig {
+    fn default() -> Self {
+        Self {
+            pointer: true,
+            keyboard: true,
+            text_entry: true,
+        }
+    }
+}
+
+impl PermissionConfig {
+    pub fn to_set(&self) -> PermissionSet {
+        PermissionSet::none()
+            .pointer(self.pointer)
+            .keyboard(self.keyboard)
+            .text_entry(self.text_entry)
+    }
+}
+
+/// Privacy controls governing whether captured screenshots may be sent to a
+/// cloud provider. Audio transcription and local Ollama inference stay local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Explicitly permit screen images to leave the computer for a cloud
+    /// provider such as Gemini.
+    pub allow_cloud_vision: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            allow_cloud_vision: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -197,6 +245,10 @@ pub struct AppConfig {
     /// AI provider selection and inference settings. API keys themselves are
     /// read from the environment variable named here, never stored in config.
     pub provider: ProviderConfig,
+    /// User granted desktop-control permissions.
+    pub permissions: PermissionConfig,
+    /// Screen/audio transmission privacy controls.
+    pub privacy: PrivacyConfig,
 }
 
 impl Default for AppConfig {
@@ -208,6 +260,8 @@ impl Default for AppConfig {
             vision: VisionConfig::default(),
             audio: AudioConfig::default(),
             provider: ProviderConfig::default(),
+            permissions: PermissionConfig::default(),
+            privacy: PrivacyConfig::default(),
         }
     }
 }
@@ -353,6 +407,14 @@ impl ConfigStore {
         self.config.window.y = Some(y);
     }
 
+    pub fn set_permissions(&mut self, permissions: PermissionConfig) {
+        self.config.permissions = permissions;
+    }
+
+    pub fn set_privacy(&mut self, privacy: PrivacyConfig) {
+        self.config.privacy = privacy;
+    }
+
     pub fn save(&self) -> Result<(), ConfigError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
@@ -490,6 +552,34 @@ mod tests {
             store.config().emergency_stop.double_escape_ms,
             DEFAULT_DOUBLE_ESCAPE_MS
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn permission_and_privacy_controls_roundtrip() {
+        let path = temp_path("permissions");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        assert!(store.config().permissions.pointer);
+        assert!(store.config().permissions.keyboard);
+        assert!(store.config().permissions.text_entry);
+        assert!(store.config().privacy.allow_cloud_vision);
+        assert_eq!(store.config().permissions.to_set(), PermissionSet::all());
+
+        store.set_permissions(PermissionConfig {
+            pointer: true,
+            keyboard: false,
+            text_entry: false,
+        });
+        store.set_privacy(PrivacyConfig {
+            allow_cloud_vision: false,
+        });
+        store.save().unwrap();
+
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        assert!(loaded.config().permissions.pointer);
+        assert!(!loaded.config().permissions.keyboard);
+        assert!(!loaded.config().permissions.text_entry);
+        assert!(!loaded.config().privacy.allow_cloud_vision);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

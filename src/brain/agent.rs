@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::app::events::ChatMessage;
+use crate::app::events::{ChatMessage, ScreenAnnotation};
 use crate::control::cancellation::CancellationToken;
 use crate::control::executor::{ActionExecutor, ExecutionError};
 use crate::control::geometry::{Rect, ScreenGeometry};
@@ -55,13 +55,32 @@ pub enum AgentOutcome {
 /// Typed events sent from the agent worker to the engine thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEventKind {
-    Observing { detail: String },
-    Acting { description: String },
-    Confirmation { prompt: String },
-    Speak { text: String },
-    Completed { summary: String, evidence: String },
-    Failed { message: String },
-    Finished { outcome: AgentOutcome },
+    Observing {
+        detail: String,
+    },
+    Acting {
+        description: String,
+    },
+    Confirmation {
+        prompt: String,
+    },
+    Annotate {
+        annotations: Vec<ScreenAnnotation>,
+        duration_ms: u64,
+    },
+    Speak {
+        text: String,
+    },
+    Completed {
+        summary: String,
+        evidence: String,
+    },
+    Failed {
+        message: String,
+    },
+    Finished {
+        outcome: AgentOutcome,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +131,8 @@ pub struct AgentRequest {
     pub observation: ObservationHandle,
     pub cancel: CancellationToken,
     pub executor_factory: ExecutorFactory,
+    pub permissions: PermissionSet,
+    pub cloud_vision_allowed: bool,
 }
 
 enum RunStop {
@@ -369,6 +390,18 @@ impl<'a> AgentRun<'a> {
                         }
                     }
                 }
+                AgentAction::Annotate {
+                    annotations,
+                    duration_ms,
+                } => {
+                    let description = format!("Annotate screen ({} item(s))", annotations.len());
+                    self.memory.record_action_started(&description);
+                    self.emit(AgentEventKind::Annotate {
+                        annotations,
+                        duration_ms,
+                    });
+                    self.memory.record_action_success(&description);
+                }
                 AgentAction::Speak { text } => {
                     let description = format!("Speak \"{text}\"");
                     self.memory.record_action_started(&description);
@@ -480,6 +513,11 @@ impl<'a> AgentRun<'a> {
         if let Err(err) = action.validate() {
             return self.pending_failure(format!("Invalid action: {err}"));
         }
+        if let AgentAction::Annotate { annotations, .. } = action {
+            if let Err(err) = self.validate_annotation_geometry(annotations) {
+                return self.pending_failure(err);
+            }
+        }
         let Some(desktop) = action.desktop_action() else {
             return Check::Proceed;
         };
@@ -496,6 +534,9 @@ impl<'a> AgentRun<'a> {
                     )))
                 }
             }
+        }
+        if let Some(executor) = self.executor.as_mut() {
+            executor.set_permissions(self.request.permissions);
         }
         let cancel = self.request.cancel.clone();
         let validation = match self.executor.as_ref() {
@@ -545,6 +586,60 @@ impl<'a> AgentRun<'a> {
         }
     }
 
+    fn validate_annotation_geometry(&self, annotations: &[ScreenAnnotation]) -> Result<(), String> {
+        let geometry = self.geometry_from_latest_view()?;
+        for annotation in annotations {
+            match annotation {
+                ScreenAnnotation::Circle { x, y, .. }
+                | ScreenAnnotation::Click { x, y, .. }
+                | ScreenAnnotation::Label { x, y, .. } => {
+                    geometry
+                        .validate(crate::control::geometry::Point { x: *x, y: *y })
+                        .map_err(|err| format!("annotation is outside the desktop: {err}"))?;
+                }
+                ScreenAnnotation::Arrow {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    ..
+                } => {
+                    for (x, y) in [(*from_x, *from_y), (*to_x, *to_y)] {
+                        geometry
+                            .validate(crate::control::geometry::Point { x, y })
+                            .map_err(|err| format!("annotation is outside the desktop: {err}"))?;
+                    }
+                }
+                ScreenAnnotation::Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let right = i64::from(*x) + i64::from(*width) - 1;
+                    let bottom = i64::from(*y) + i64::from(*height) - 1;
+                    let right = i32::try_from(right)
+                        .map_err(|_| "annotation region is outside the desktop".to_string())?;
+                    let bottom = i32::try_from(bottom)
+                        .map_err(|_| "annotation region is outside the desktop".to_string())?;
+                    for point in [
+                        crate::control::geometry::Point { x: *x, y: *y },
+                        crate::control::geometry::Point {
+                            x: right,
+                            y: bottom,
+                        },
+                    ] {
+                        geometry.validate(point).map_err(|err| {
+                            format!("annotation region is outside the desktop: {err}")
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn geometry_from_latest_view(&self) -> Result<ScreenGeometry, String> {
         let view = self.latest_view.as_ref().ok_or_else(|| {
             "No screen observation is available for coordinate mapping.".to_string()
@@ -581,11 +676,17 @@ impl<'a> AgentRun<'a> {
                 metadata.desktop_rect.width,
                 metadata.desktop_rect.height
             ));
-            if self.request.provider.supports_vision() {
+            if self.request.provider.supports_vision()
+                && (!self.request.provider.is_cloud() || self.request.cloud_vision_allowed)
+            {
                 images.push(ProviderImage::new(
                     frame.encoded.mime_type(),
                     frame.encoded.bytes.clone(),
                 ));
+            } else if self.request.provider.supports_vision() {
+                user_text.push_str(
+                    "\nCloud screenshot transmission is disabled in privacy settings; explain that you cannot view the screen until the user enables cloud screenshots.",
+                );
             } else {
                 user_text.push_str(
                     "\nThe configured provider cannot receive images; explain that vision verification is unavailable instead of pretending to see the screen.",
@@ -618,7 +719,9 @@ impl<'a> AgentRun<'a> {
                 frame.frame.metadata.desktop_rect.width,
                 frame.frame.metadata.desktop_rect.height
             ));
-            if self.request.provider.supports_vision() {
+            if self.request.provider.supports_vision()
+                && (!self.request.provider.is_cloud() || self.request.cloud_vision_allowed)
+            {
                 images.push(ProviderImage::new(
                     frame.encoded.mime_type(),
                     frame.encoded.bytes.clone(),
@@ -663,6 +766,12 @@ impl<'a> AgentRun<'a> {
                     .to_string(),
             ));
         }
+        if self.request.provider.is_cloud() && !self.request.cloud_vision_allowed {
+            return Check::Stop(RunStop::Failed(
+                "Cloud screenshot transmission is disabled in privacy settings; enable it or use a local provider so completion can be visually verified."
+                    .to_string(),
+            ));
+        }
         // OBSERVE + VERIFY: always capture a fresh frame after the last action.
         if let Err(stop) = self.capture_observation("Capturing a fresh screen for verification") {
             return Check::Stop(stop);
@@ -702,7 +811,7 @@ fn planner_system_prompt() -> String {
     format!(
         "You are ENAM, a careful desktop automation agent on Linux. You receive a fresh screenshot and a bounded session context. Follow OBSERVE -> REASON -> PLAN -> VALIDATE -> ACT -> OBSERVE -> VERIFY.\n\
 Respond with exactly one JSON object matching the required schema. Never output shell commands; only use the structured actions.\n\
-Actions: observe_screen; move_mouse(x,y); click(x,y,button left|middle|right); double_click(x,y); right_click(x,y); scroll(delta_x,delta_y in wheel steps); type_text(text); press_key(key plus optional modifiers ctrl|alt|shift|super); wait(milliseconds); request_confirmation(prompt); speak(text); complete_task(summary,evidence).\n\
+Actions: observe_screen; move_mouse(x,y); click(x,y,button left|middle|right); double_click(x,y); right_click(x,y); scroll(delta_x,delta_y in wheel steps); type_text(text); press_key(key plus optional modifiers ctrl|alt|shift|super); wait(milliseconds); request_confirmation(prompt); annotate(annotations array of circle/arrow/region/label/click with absolute coordinates and optional label, duration_ms); speak(text); complete_task(summary,evidence).\n\
 Use absolute desktop pixel coordinates within the monitor rectangles. Prefer one deliberate action at a time, then observe its result. You may use press_key with super, type_text and press_key Enter to launch an application when needed. For sensitive or irreversible operations such as permanent deletion, sending messages/emails, publishing, financial actions or system changes, use request_confirmation before acting.\n\
 Only call complete_task when the screenshot clearly shows the task is done; a separate verifier will inspect a fresh screenshot. If an action failed, read the error, observe again and choose a different safe approach instead of repeating the same failing action.\n\
 Schema: {}",
@@ -753,14 +862,31 @@ mod tests {
         responses: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
         requests: Mutex<Vec<ProviderRequest>>,
         vision: bool,
+        cloud: bool,
     }
 
     impl MockProvider {
         fn new(responses: Vec<Result<ProviderResponse, ProviderError>>, vision: bool) -> Arc<Self> {
+            Self::build(responses, vision, false)
+        }
+
+        fn cloud(
+            responses: Vec<Result<ProviderResponse, ProviderError>>,
+            vision: bool,
+        ) -> Arc<Self> {
+            Self::build(responses, vision, true)
+        }
+
+        fn build(
+            responses: Vec<Result<ProviderResponse, ProviderError>>,
+            vision: bool,
+            cloud: bool,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 responses: Mutex::new(responses.into()),
                 requests: Mutex::new(Vec::new()),
                 vision,
+                cloud,
             })
         }
 
@@ -779,6 +905,10 @@ mod tests {
 
         fn supports_vision(&self) -> bool {
             self.vision
+        }
+
+        fn is_cloud(&self) -> bool {
+            self.cloud
         }
 
         fn generate(
@@ -1032,6 +1162,8 @@ mod tests {
             observation,
             cancel,
             executor_factory: factory,
+            permissions: PermissionSet::all(),
+            cloud_vision_allowed: true,
         }
     }
 
@@ -1545,5 +1677,72 @@ mod tests {
         vision.shutdown();
         assert_eq!(outcome, AgentOutcome::Cancelled);
         assert!(stopped_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn request_permissions_are_enforced_before_any_action_runs() {
+        let (mut vision, observation) = test_observation();
+        let provider = MockProvider::new(
+            vec![
+                planner_action(json!({"type": "type_text", "text": "blocked"})),
+                planner_action(json!({"type": "type_text", "text": "blocked"})),
+                planner_action(json!({"type": "type_text", "text": "blocked"})),
+                planner_action(json!({"type": "type_text", "text": "blocked"})),
+            ],
+            true,
+        );
+        let (factory, harness) = executor_factory(None);
+        let (tx, rx) = mpsc::channel();
+        let control = mpsc::channel();
+        let mut request = make_request(
+            "Type blocked",
+            provider.clone(),
+            observation,
+            factory,
+            CancellationToken::new(),
+        );
+        request.permissions = PermissionSet::none();
+        let outcome = run_agent(request, control.1, &tx);
+        vision.shutdown();
+        assert_eq!(outcome, AgentOutcome::Failed);
+        assert!(harness.attempts.lock().unwrap().is_empty());
+        assert!(harness.performed.lock().unwrap().is_empty());
+        assert_eq!(provider.requests().len(), 4);
+        let events: Vec<AgentEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            AgentEventKind::Failed { ref message } if message.contains("consecutive failed steps")
+        )));
+    }
+
+    #[test]
+    fn cloud_provider_respects_privacy_switch_and_never_receives_images() {
+        let (mut vision, observation) = test_observation();
+        let provider = MockProvider::cloud(
+            vec![planner_action(json!({
+                "type": "complete_task",
+                "summary": "Done",
+                "evidence": "Claimed"
+            }))],
+            true,
+        );
+        let (factory, _harness) = executor_factory(None);
+        let (tx, _rx) = mpsc::channel();
+        let control = mpsc::channel();
+        let mut request = make_request(
+            "Do work",
+            provider.clone(),
+            observation,
+            factory,
+            CancellationToken::new(),
+        );
+        request.cloud_vision_allowed = false;
+        let outcome = run_agent(request, control.1, &tx);
+        vision.shutdown();
+        assert_eq!(outcome, AgentOutcome::Failed);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].messages[0].images.is_empty());
+        assert!(requests[0].messages[0].text.contains("privacy settings"));
     }
 }
