@@ -25,6 +25,8 @@ use crate::control::cancellation::CancellationToken;
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_GEMINI_KEY_ENV: &str = "GEMINI_API_KEY";
+/// Default model for the cloud Gemini API. Users can override it in config.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCELLATION_POLL: Duration = Duration::from_millis(20);
@@ -36,13 +38,13 @@ const MAX_ERROR_BODY: usize = 600;
 pub enum ProviderKind {
     /// Explicitly disable AI reasoning.
     None,
-    /// Prefer a local Ollama endpoint when available, otherwise use Gemini
-    /// only when an API key environment variable is configured.
-    #[default]
+    /// Prefer Gemini when a model and API key environment variable are
+    /// configured, otherwise fall back to a local Ollama endpoint.
     Auto,
     /// Local Ollama HTTP API (no automatic model download).
     Ollama,
-    /// Google Gemini Generative Language API.
+    /// Google Gemini Generative Language API (cloud, default).
+    #[default]
     Gemini,
 }
 
@@ -77,8 +79,8 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            provider: ProviderKind::Auto,
-            model: None,
+            provider: ProviderKind::Gemini,
+            model: Some(DEFAULT_GEMINI_MODEL.to_string()),
             endpoint: None,
             api_key_env: None,
             temperature: 0.0,
@@ -1020,41 +1022,49 @@ impl AiProvider for GeminiProvider {
 }
 
 /// Resolve the configured provider into a concrete real provider. `Auto`
-/// prefers a reachable local Ollama instance and only falls back to Gemini
-/// when an explicit model and API key environment are configured.
+/// prefers the cloud Gemini API when an explicit model and API key environment
+/// variable are configured, and only falls back to a local Ollama endpoint when
+/// cloud Gemini is unavailable.
 pub fn resolve_provider(config: &ProviderConfig) -> Result<Arc<dyn AiProvider>, ProviderError> {
     config.validate().map_err(ProviderError::Config)?;
     match config.provider {
         ProviderKind::None => Err(ProviderError::NotConfigured),
         ProviderKind::Ollama => Ok(Arc::new(OllamaProvider::connect(config)?)),
         ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::connect(config)?)),
-        ProviderKind::Auto => match OllamaProvider::connect(config) {
-            Ok(provider) => Ok(Arc::new(provider)),
-            Err(ollama_error) => {
-                let gemini_key_configured = config
-                    .api_key_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(DEFAULT_GEMINI_KEY_ENV)
-                    .to_string();
-                let has_key = std::env::var(&gemini_key_configured)
-                    .map(|value| !value.trim().is_empty())
-                    .unwrap_or(false);
-                if config.model.is_some() && has_key {
-                    match GeminiProvider::connect(config) {
+        ProviderKind::Auto => {
+            let key_env = config
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(DEFAULT_GEMINI_KEY_ENV);
+            let has_key = std::env::var(key_env)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            let has_model = config
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|model| !model.is_empty());
+            if has_model && has_key {
+                match GeminiProvider::connect(config) {
+                    Ok(provider) => Ok(Arc::new(provider)),
+                    Err(gemini_error) => match OllamaProvider::connect(config) {
                         Ok(provider) => Ok(Arc::new(provider)),
-                        Err(gemini_error) => Err(ProviderError::Unavailable(format!(
-                            "local Ollama failed: {ollama_error}; Gemini failed: {gemini_error}"
+                        Err(ollama_error) => Err(ProviderError::Unavailable(format!(
+                            "Gemini failed: {gemini_error}; local Ollama failed: {ollama_error}"
                         ))),
-                    }
-                } else {
-                    Err(ProviderError::Unavailable(format!(
-                        "No AI provider is available (local Ollama: {ollama_error})"
-                    )))
+                    },
+                }
+            } else {
+                match OllamaProvider::connect(config) {
+                    Ok(provider) => Ok(Arc::new(provider)),
+                    Err(ollama_error) => Err(ProviderError::Unavailable(format!(
+                        "No AI provider is available (configure provider.model and {key_env} or a local Ollama model; local Ollama: {ollama_error})"
+                    ))),
                 }
             }
-        },
+        }
     }
 }
 
@@ -1654,37 +1664,56 @@ mod tests {
     }
 
     #[test]
-    fn auto_prefers_ollama_and_can_fall_back_to_configured_gemini() {
+    fn defaults_to_gemini_cloud_without_falling_back_to_local_ollama() {
+        let env_name = unique_env("ENAM_DEFAULT_GEMINI_KEY");
+        let config = ProviderConfig {
+            api_key_env: Some(env_name.clone()),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(config.provider, ProviderKind::Gemini);
+        assert_eq!(config.model.as_deref(), Some(DEFAULT_GEMINI_MODEL));
+
+        let error = resolve_provider(&config).err().unwrap();
+        assert!(matches!(
+            error,
+            ProviderError::MissingCredentials(ref name) if name.contains(&env_name)
+        ));
+
+        std::env::set_var(&env_name, "default-key");
+        let provider = resolve_provider(&config).unwrap();
+        std::env::remove_var(&env_name);
+        assert!(provider.is_cloud());
+        assert!(provider.status().label.contains("Gemini"));
+        assert!(provider.status().label.contains(DEFAULT_GEMINI_MODEL));
+    }
+
+    #[test]
+    fn auto_prefers_configured_gemini_and_falls_back_to_ollama() {
+        let env_name = unique_env("ENAM_GEMINI_KEY");
+        std::env::set_var(&env_name, "auto-key");
+        let config = ProviderConfig {
+            provider: ProviderKind::Auto,
+            model: Some("gemini-model".to_string()),
+            endpoint: Some("https://example.invalid/v1beta".to_string()),
+            api_key_env: Some(env_name.clone()),
+            ..ProviderConfig::default()
+        };
+        let provider = resolve_provider(&config).unwrap();
+        assert!(provider.status().label.contains("Gemini"));
+        assert!(provider.is_cloud());
+        std::env::remove_var(&env_name);
+
         let server = MockServer::start(vec![json_response(tags_body(&["local-model"]))]);
         let config = ProviderConfig {
             provider: ProviderKind::Auto,
+            model: None,
             endpoint: Some(server.endpoint.clone()),
             ..ProviderConfig::default()
         };
         let provider = resolve_provider(&config).unwrap();
         assert!(provider.status().label.contains("Ollama"));
         assert!(provider.status().label.contains("local-model"));
-        let _ = server.finish();
-
-        let env_name = unique_env("ENAM_GEMINI_KEY");
-        std::env::set_var(&env_name, "auto-key");
-        let server = MockServer::start(vec![MockResponse {
-            status: 404,
-            content_type: "application/json",
-            body: "missing".to_string(),
-            delay: Duration::ZERO,
-        }]);
-        let config = ProviderConfig {
-            provider: ProviderKind::Auto,
-            model: Some("gemini-model".to_string()),
-            endpoint: Some(server.endpoint.clone()),
-            api_key_env: Some(env_name.clone()),
-            ..ProviderConfig::default()
-        };
-        let provider = resolve_provider(&config).unwrap();
-        assert!(provider.status().label.contains("Gemini"));
         let requests = server.finish();
-        std::env::remove_var(&env_name);
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET /api/tags"));
     }

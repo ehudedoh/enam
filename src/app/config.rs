@@ -729,9 +729,12 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(
             config.provider.provider,
-            crate::brain::provider::ProviderKind::Auto
+            crate::brain::provider::ProviderKind::Gemini
         );
-        assert_eq!(config.provider.model, None);
+        assert_eq!(
+            config.provider.model.as_deref(),
+            Some(crate::brain::provider::DEFAULT_GEMINI_MODEL)
+        );
         assert_eq!(config.provider.api_key_env, None);
 
         let path = temp_path("provider-roundtrip");

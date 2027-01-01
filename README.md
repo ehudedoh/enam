@@ -25,9 +25,10 @@ downloads large models automatically and contains no telemetry.
 - **Collaboration**: live voice and text steering, manual takeover/pause,
   emergency stop, safe resumption after re-observation, and temporary
   click-through visual annotations.
-- **Providers**: local Ollama and Google Gemini REST implementations with
-  structured JSON output, vision requests, streaming support, explicit quota
-  and connection errors, and prompt cancellation.
+- **Providers**: Google Gemini cloud REST is the default provider, with local
+  Ollama kept as an optional fallback. Both support structured JSON output,
+  vision requests, streaming, explicit quota and connection errors, and prompt
+  cancellation.
 - **Privacy**: pointer/keyboard/text permissions and cloud screenshot consent
   are configurable in the expanded panel and stored in `config.json`. API keys
   are read only from environment variables, never stored in the config file.
@@ -110,8 +111,8 @@ Provider settings under `"provider"` in `config.json`:
 
 ```json
 {
-  "provider": "auto",
-  "model": null,
+  "provider": "gemini",
+  "model": "gemini-2.5-flash",
   "endpoint": null,
   "api_key_env": null,
   "temperature": 0.0,
@@ -120,32 +121,29 @@ Provider settings under `"provider"` in `config.json`:
 }
 ```
 
+- `"gemini"` is the default and uses the Gemini cloud API. Set `"model"` to a
+  model available to your account, `"api_key_env"` to the environment variable
+  containing your key (default `GEMINI_API_KEY`), and optionally `"endpoint"`.
+  ENAM does not start or load local models in this mode.
 - `"none"` disables AI reasoning.
-- `"ollama"` uses a local Ollama server (default `http://127.0.0.1:11434`).
-  Set `"model"` to an already installed model; ENAM checks `/api/tags` and
-  refuses missing models instead of downloading them.
-- `"gemini"` uses the Gemini Generative Language API. Set `"model"` to a
-  current model ID, `"api_key_env"` to the environment variable containing
-  your key (default `GEMINI_API_KEY`), and optionally `"endpoint"`.
-- `"auto"` prefers local Ollama when reachable with a configured/available
-  model, otherwise falls back to Gemini only when a model and key environment
-  variable are configured.
+- `"ollama"` is optional and uses a local Ollama server (default
+  `http://127.0.0.1:11434`). Set `"model"` to an already installed model;
+  ENAM checks `/api/tags` and refuses missing models instead of downloading
+  them.
+- `"auto"` prefers Gemini when a model and API key environment variable are
+  configured, otherwise falls back to local Ollama.
 
 Example:
 
 ```bash
 export GEMINI_API_KEY="your-key-here"
+enam --diagnostics
+enam
 ```
 
-```json
-{
-  "provider": {
-    "provider": "gemini",
-    "model": "gemini-2.5-flash",
-    "api_key_env": "GEMINI_API_KEY"
-  }
-}
-```
+With the default configuration, no `config.json` provider section is required
+once `GEMINI_API_KEY` is exported. Keep the key in the environment only; it is
+never written to the configuration file.
 
 No credentials are written to disk or printed in logs or diagnostics.
 
