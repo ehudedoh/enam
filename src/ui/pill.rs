@@ -284,6 +284,18 @@ impl PillView {
                 self.controls.append(&expand);
             }
             AgentState::Processing | AgentState::Observing | AgentState::Acting => {
+                // Live voice steering and manual takeover stay reachable from
+                // the pill while a task is running.
+                self.controls.append(&self.ptt_button());
+                let send_takeover = Rc::clone(&send);
+                self.controls.append(&icon_button(
+                    "media-playback-pause-symbolic",
+                    "Pause for manual control",
+                    &["resume-button"],
+                    move || {
+                        send_takeover(UiCommand::TakeOver);
+                    },
+                ));
                 let send_interrupt = Rc::clone(&send);
                 self.controls.append(&icon_button(
                     "process-stop-symbolic",

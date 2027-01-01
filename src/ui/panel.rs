@@ -52,6 +52,7 @@ pub struct ExpandedPanel {
     entry: gtk::Entry,
     mic_button: gtk::Button,
     stop_button: gtk::Button,
+    pause_button: gtk::Button,
     send: CommandSink,
 }
 
@@ -229,7 +230,20 @@ impl ExpandedPanel {
             });
         }
 
+        let pause_button = gtk::Button::from_icon_name("media-playback-pause-symbolic");
+        pause_button.set_css_classes(&["flat-icon", "resume-button"]);
+        pause_button.set_tooltip_text(Some("Pause automated input for manual takeover"));
+        pause_button.set_valign(gtk::Align::Center);
+        pause_button.set_sensitive(false);
+        {
+            let send_pause = Rc::clone(&send);
+            pause_button.connect_clicked(move |_| {
+                send_pause(UiCommand::TakeOver);
+            });
+        }
+
         input_row.append(&mic_button);
+        input_row.append(&pause_button);
         input_row.append(&stop_button);
         root.append(&input_row);
 
@@ -275,6 +289,7 @@ impl ExpandedPanel {
             entry,
             mic_button,
             stop_button,
+            pause_button,
             send,
         }
     }
@@ -509,16 +524,19 @@ impl ExpandedPanel {
                 .set_css_classes(&["flat-icon", "mic-button"]);
             self.mic_button
                 .set_tooltip_text(Some("Hold to talk (push-to-talk)"));
-            self.mic_button.set_sensitive(matches!(
-                snapshot.state,
-                AgentState::Idle
-                    | AgentState::Completed
-                    | AgentState::Error
-                    | AgentState::Interrupted
-            ));
+            // Voice steering stays available while ENAM works: pressing the
+            // microphone cancels the current run and starts a new listening
+            // session in the same conversation. It is unavailable only while
+            // already listening.
+            self.mic_button
+                .set_sensitive(snapshot.state != AgentState::Listening);
         }
 
         self.stop_button.set_sensitive(snapshot.can_stop());
+        self.pause_button.set_sensitive(matches!(
+            snapshot.state,
+            AgentState::Processing | AgentState::Observing | AgentState::Acting
+        ));
         self.entry.set_sensitive(true);
     }
 
