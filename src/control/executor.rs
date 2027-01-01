@@ -101,12 +101,17 @@ impl ActionExecutor {
         self.permissions = permissions;
     }
 
-    /// Validate and execute one action. `Wait` is implemented here so every
-    /// delay remains immediately cancellable; other actions are checked
-    /// against permissions, screen geometry and backend capabilities before
-    /// reaching the backend.
-    pub fn execute(
-        &mut self,
+    /// Refresh the desktop geometry used for coordinate validation after a
+    /// newer observation reports a monitor layout change.
+    pub fn set_geometry(&mut self, geometry: ScreenGeometry) {
+        self.geometry = geometry;
+    }
+
+    /// Validate an action before execution without generating any input.
+    /// The agent calls this during its VALIDATE phase; [`Self::execute`] runs
+    /// the same checks again so validation can never be bypassed.
+    pub fn validate(
+        &self,
         action: &DesktopAction,
         cancel: &CancellationToken,
     ) -> Result<(), ExecutionError> {
@@ -121,6 +126,19 @@ impl ActionExecutor {
                 reason: capabilities.description,
             }));
         }
+        Ok(())
+    }
+
+    /// Validate and execute one action. `Wait` is implemented here so every
+    /// delay remains immediately cancellable; other actions are checked
+    /// against permissions, screen geometry and backend capabilities before
+    /// reaching the backend.
+    pub fn execute(
+        &mut self,
+        action: &DesktopAction,
+        cancel: &CancellationToken,
+    ) -> Result<(), ExecutionError> {
+        self.validate(action, cancel)?;
         if let DesktopAction::Wait { milliseconds } = action {
             return if cancel.wait_timeout(Duration::from_millis(*milliseconds)) {
                 Ok(())

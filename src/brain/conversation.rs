@@ -1,40 +1,16 @@
 //! Conversation session state.
 //!
-//! AI provider integration arrives in its own milestone. Until a provider is
-//! actually configured and available, requests are refused explicitly rather
-//! than answered with a fabricated response.
+//! Provider execution is performed by the agent loop; this conversation store
+//! owns bounded history and reports the real provider availability. Requests
+//! are refused explicitly while no provider is available rather than answered
+//! with a fabricated response.
 
 use std::collections::VecDeque;
-use std::fmt;
 
 use crate::app::events::{ChatMessage, ProviderStatus};
 
 /// Maximum number of messages retained in RAM for a session.
 pub const MAX_HISTORY: usize = 200;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConversationError {
-    ProviderNotConfigured,
-    ResumeUnavailable,
-}
-
-impl fmt::Display for ConversationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ProviderNotConfigured => {
-                write!(
-                    f,
-                    "No AI provider is configured. Configure a provider before sending a task."
-                )
-            }
-            Self::ResumeUnavailable => {
-                write!(f, "No active task can be resumed yet.")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConversationError {}
 
 pub struct Conversation {
     provider: ProviderStatus,
@@ -59,6 +35,11 @@ impl Conversation {
         self.provider.clone()
     }
 
+    /// Update the provider reported to the interface after real resolution.
+    pub fn set_provider_status(&mut self, status: ProviderStatus) {
+        self.provider = status;
+    }
+
     pub fn history(&self) -> &VecDeque<ChatMessage> {
         &self.history
     }
@@ -69,20 +50,6 @@ impl Conversation {
             self.history.pop_front();
         }
         self.history.push_back(message);
-    }
-
-    /// Submit a new task. Without a configured provider this returns an
-    /// explicit error; no synthetic assistant reply is generated.
-    pub fn submit(&mut self, _task: &str) -> Result<String, ConversationError> {
-        if !self.provider.available {
-            return Err(ConversationError::ProviderNotConfigured);
-        }
-        // Provider execution will be implemented in the AI providers milestone.
-        Err(ConversationError::ProviderNotConfigured)
-    }
-
-    pub fn resume(&mut self) -> Result<String, ConversationError> {
-        Err(ConversationError::ResumeUnavailable)
     }
 }
 
@@ -115,21 +82,13 @@ mod tests {
     }
 
     #[test]
-    fn submit_without_provider_is_an_explicit_error() {
+    fn provider_status_updates_are_reported_truthfully() {
         let mut conversation = Conversation::new();
-        assert_eq!(
-            conversation.submit("Open Firefox"),
-            Err(ConversationError::ProviderNotConfigured)
-        );
-        assert!(conversation.history().is_empty());
-    }
-
-    #[test]
-    fn resume_without_agent_is_an_explicit_error() {
-        let mut conversation = Conversation::new();
-        assert_eq!(
-            conversation.resume(),
-            Err(ConversationError::ResumeUnavailable)
-        );
+        conversation.set_provider_status(ProviderStatus {
+            available: true,
+            label: "test provider".to_string(),
+        });
+        assert!(conversation.provider_status().available);
+        assert_eq!(conversation.provider_status().label, "test provider");
     }
 }

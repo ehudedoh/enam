@@ -16,6 +16,7 @@ use crate::audio::language::SpeechLanguage;
 use crate::audio::model::WhisperModelSize;
 use crate::audio::stt::SttConfig;
 use crate::audio::vad::VadConfig;
+use crate::brain::provider::ProviderConfig;
 use crate::safety::emergency_stop::{clamp_interval_ms, DEFAULT_DOUBLE_ESCAPE_MS};
 use crate::vision::observation::ObservationConfig;
 use crate::vision::preprocess::PreprocessMode;
@@ -185,7 +186,7 @@ impl AudioConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
@@ -193,6 +194,9 @@ pub struct AppConfig {
     pub emergency_stop: EmergencyStopConfig,
     pub vision: VisionConfig,
     pub audio: AudioConfig,
+    /// AI provider selection and inference settings. API keys themselves are
+    /// read from the environment variable named here, never stored in config.
+    pub provider: ProviderConfig,
 }
 
 impl Default for AppConfig {
@@ -203,6 +207,7 @@ impl Default for AppConfig {
             emergency_stop: EmergencyStopConfig::default(),
             vision: VisionConfig::default(),
             audio: AudioConfig::default(),
+            provider: ProviderConfig::default(),
         }
     }
 }
@@ -295,6 +300,12 @@ impl ConfigStore {
                     return Err(ConfigError::Parse {
                         path: path.clone(),
                         message: format!("invalid audio configuration: {message}"),
+                    });
+                }
+                if let Err(message) = config.provider.validate() {
+                    return Err(ConfigError::Parse {
+                        path: path.clone(),
+                        message: format!("invalid provider configuration: {message}"),
                     });
                 }
                 config
@@ -620,6 +631,56 @@ mod tests {
         store.save().unwrap();
         let loaded = ConfigStore::load(path.clone()).unwrap();
         assert_eq!(loaded.config().audio, store.config().audio);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn provider_defaults_and_roundtrip_never_store_secrets() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.provider.provider,
+            crate::brain::provider::ProviderKind::Auto
+        );
+        assert_eq!(config.provider.model, None);
+        assert_eq!(config.provider.api_key_env, None);
+
+        let path = temp_path("provider-roundtrip");
+        let mut store = ConfigStore::load(path.clone()).unwrap();
+        store.config_mut().provider = ProviderConfig {
+            provider: crate::brain::provider::ProviderKind::Gemini,
+            model: Some("gemini-test-model".to_string()),
+            endpoint: Some("https://example.invalid/v1beta".to_string()),
+            api_key_env: Some("ENAM_TEST_GEMINI_KEY".to_string()),
+            temperature: 0.4,
+            max_output_tokens: 2048,
+            timeout_seconds: 45,
+        };
+        store.save().unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("gemini-test-model"));
+        assert!(raw.contains("ENAM_TEST_GEMINI_KEY"));
+        assert!(!raw.contains("api_key\""));
+        let loaded = ConfigStore::load(path.clone()).unwrap();
+        assert_eq!(loaded.config().provider, store.config().provider);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_provider_settings_are_rejected() {
+        let path = temp_path("provider-invalid");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for body in [
+            r#"{"schema_version": 1, "provider": {"temperature": 5.0}}"#,
+            r#"{"schema_version": 1, "provider": {"max_output_tokens": 0}}"#,
+            r#"{"schema_version": 1, "provider": {"timeout_seconds": 0}}"#,
+            r#"{"schema_version": 1, "provider": {"endpoint": "ftp://bad"}}"#,
+            r#"{"schema_version": 1, "provider": {"model": "  "}}"#,
+            r#"{"schema_version": 1, "provider": {"provider": "unknown"}}"#,
+        ] {
+            fs::write(&path, body).unwrap();
+            let (_, error) = ConfigStore::load_or_default(path.clone());
+            assert!(matches!(error, Some(ConfigError::Parse { .. })), "{body}");
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

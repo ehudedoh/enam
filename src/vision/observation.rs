@@ -281,6 +281,12 @@ impl ObservationSession {
         self.next_capture_at
     }
 
+    /// Ignore the adaptive backoff for the next poll so an action result can
+    /// be observed promptly. The policy schedule resumes after that capture.
+    pub fn schedule_capture_now(&mut self) {
+        self.next_capture_at = Duration::ZERO;
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stopped
     }

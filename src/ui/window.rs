@@ -238,7 +238,8 @@ fn build_window(
 
     let vision_config = store.borrow().config().vision.clone();
     let audio_config = store.borrow().config().audio.clone();
-    let mut engine = EngineHandle::spawn_with_audio(vision_config, audio_config)
+    let provider_config = store.borrow().config().provider.clone();
+    let mut engine = EngineHandle::spawn_configured(vision_config, audio_config, provider_config)
         .context("cannot start the ENAM engine")?;
     let updates = engine
         .take_updates()

@@ -7,8 +7,9 @@
 //! session is opened when active work begins and closed (releasing the X11
 //! connection or Wayland portal session and PipeWire stream) when it ends.
 
+use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,13 +18,14 @@ use crate::control::cancellation::CancellationToken;
 use crate::platform::is_wayland_session;
 use crate::platform::wayland_capture::{WaylandScreenCastCapture, PORTAL_START_TIMEOUT};
 use crate::platform::x11_capture::X11Capture;
-use crate::vision::capture::{CaptureError, CaptureTarget, FrameSource};
+use crate::vision::capture::{CaptureError, CaptureTarget, FrameSource, MonitorInfo};
 use crate::vision::frame::CaptureBackendKind;
 use crate::vision::observation::{
     ObservationConfig, ObservationEvent, ObservationEventKind, ObservationSession,
     ObservationStats, ObservationStopReason,
 };
 use crate::vision::preprocess::PreprocessMode;
+use crate::vision::queue::ProcessedFrame;
 
 /// Maximum time the active worker sleeps without checking control messages.
 const ACTIVE_WAIT_SLICE: Duration = Duration::from_millis(10);
@@ -73,13 +75,269 @@ enum WorkerCommand {
     Start {
         config: ObservationConfig,
         cancel: CancellationToken,
+        epoch: u64,
     },
     Stop,
+    /// Ignore adaptive capture backoff for the next poll after an action.
+    CaptureNow,
     Shutdown,
+}
+
+/// Why waiting for a fresh observation ended unsuccessfully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservationWaitError {
+    Cancelled,
+    TimedOut,
+    Stopped(Option<String>),
+}
+
+impl fmt::Display for ObservationWaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "observation wait cancelled"),
+            Self::TimedOut => write!(f, "timed out waiting for screen observation"),
+            Self::Stopped(Some(reason)) => write!(f, "screen observation stopped: {reason}"),
+            Self::Stopped(None) => write!(f, "screen observation stopped"),
+        }
+    }
+}
+
+impl std::error::Error for ObservationWaitError {}
+
+/// Shared snapshot of the latest real screen observation. Only metadata and a
+/// cheap `Arc` to the processed frame are exposed to the agent worker.
+#[derive(Debug, Clone)]
+pub struct ObservationView {
+    pub active: bool,
+    pub frame: Option<Arc<ProcessedFrame>>,
+    pub accepted_sequence: u64,
+    pub capture_generation: u64,
+    pub monitors: Vec<MonitorInfo>,
+    pub last_error: Option<String>,
+}
+
+impl ObservationView {
+    pub fn frame_id(&self) -> Option<u64> {
+        self.frame.as_ref().map(|frame| frame.id())
+    }
+}
+
+struct ObservationState {
+    active: bool,
+    epoch: u64,
+    frame: Option<Arc<ProcessedFrame>>,
+    accepted_sequence: u64,
+    capture_generation: u64,
+    monitors: Vec<MonitorInfo>,
+    last_error: Option<String>,
+}
+
+impl ObservationState {
+    fn view(&self) -> ObservationView {
+        ObservationView {
+            active: self.active,
+            frame: self.frame.clone(),
+            accepted_sequence: self.accepted_sequence,
+            capture_generation: self.capture_generation,
+            monitors: self.monitors.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+struct MonitorShared {
+    state: Mutex<ObservationState>,
+    changed: Condvar,
+}
+
+impl MonitorShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ObservationState {
+                active: false,
+                epoch: 0,
+                frame: None,
+                accepted_sequence: 0,
+                capture_generation: 0,
+                monitors: Vec::new(),
+                last_error: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ObservationState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clear the previous session independently before its backend worker
+    /// acknowledges activation, so a new task never reads a stale frame.
+    /// Returns the new activation epoch, which stale worker messages must
+    /// match before they are allowed to change shared state.
+    fn begin_pending(&self) -> u64 {
+        let mut state = self.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        let epoch = state.epoch;
+        state.active = true;
+        state.frame = None;
+        state.accepted_sequence = 0;
+        state.monitors.clear();
+        state.last_error = None;
+        state.capture_generation = state.capture_generation.wrapping_add(1);
+        self.changed.notify_all();
+        epoch
+    }
+
+    fn is_epoch_current(&self, epoch: u64) -> bool {
+        self.lock().epoch == epoch
+    }
+
+    fn begin_session(&self, epoch: u64, monitors: Vec<MonitorInfo>) -> bool {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return false;
+        }
+        state.active = true;
+        state.frame = None;
+        state.accepted_sequence = 0;
+        state.monitors = monitors;
+        state.last_error = None;
+        state.capture_generation = state.capture_generation.wrapping_add(1);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Stop the current activation from the controller side. Advancing the
+    /// epoch makes any late worker stop or capture for the old session stale.
+    fn stop_requested(&self) {
+        let mut state = self.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.active = false;
+        self.changed.notify_all();
+    }
+
+    /// Mark a worker session stopped only if it still belongs to `epoch`.
+    fn mark_stopped(&self, epoch: u64, error: Option<String>) {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return;
+        }
+        state.active = false;
+        if error.is_some() {
+            state.last_error = error;
+        }
+        self.changed.notify_all();
+    }
+
+    fn record_capture(
+        &self,
+        epoch: u64,
+        latest: Option<Arc<ProcessedFrame>>,
+        stopped: bool,
+        error: Option<String>,
+    ) {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return;
+        }
+        state.capture_generation = state.capture_generation.wrapping_add(1);
+        if let Some(frame) = latest {
+            let sequence = frame.id();
+            if sequence > state.accepted_sequence {
+                state.accepted_sequence = sequence;
+                state.frame = Some(frame);
+            }
+        }
+        if stopped {
+            state.active = false;
+            if error.is_some() {
+                state.last_error = error;
+            }
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// Cloneable access to the observation worker's latest real frames.
+#[derive(Clone)]
+pub struct ObservationHandle {
+    shared: Arc<MonitorShared>,
+    commands: Sender<WorkerCommand>,
+}
+
+impl ObservationHandle {
+    pub fn snapshot(&self) -> ObservationView {
+        self.shared.lock().view()
+    }
+
+    /// Ask the observation worker to capture as soon as possible.
+    pub fn request_capture_now(&self) -> bool {
+        self.commands.send(WorkerCommand::CaptureNow).is_ok()
+    }
+
+    /// Wait until an accepted frame newer than `after_sequence` exists.
+    pub fn wait_for_frame(
+        &self,
+        after_sequence: u64,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ObservationView, ObservationWaitError> {
+        self.wait_until(timeout, cancel, |state| {
+            state.accepted_sequence > after_sequence
+        })
+    }
+
+    /// Wait until at least one capture attempt completes after
+    /// `after_generation`, whether it produced a new frame or a duplicate.
+    pub fn wait_for_capture(
+        &self,
+        after_generation: u64,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ObservationView, ObservationWaitError> {
+        self.wait_until(timeout, cancel, |state| {
+            state.capture_generation > after_generation
+        })
+    }
+
+    fn wait_until(
+        &self,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        mut predicate: impl FnMut(&ObservationState) -> bool,
+    ) -> Result<ObservationView, ObservationWaitError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if predicate(&state) {
+                return Ok(state.view());
+            }
+            if cancel.is_cancelled() {
+                return Err(ObservationWaitError::Cancelled);
+            }
+            if !state.active {
+                return Err(ObservationWaitError::Stopped(state.last_error.clone()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ObservationWaitError::TimedOut);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(25));
+            let (guard, _) = self
+                .shared
+                .changed
+                .wait_timeout(state, slice)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
 }
 
 struct ActiveSession {
     session: ObservationSession,
+    epoch: u64,
     started: Instant,
     backend: CaptureBackendKind,
     mode: PreprocessMode,
@@ -91,6 +349,7 @@ struct ActiveSession {
 pub struct VisionService {
     commands: Sender<WorkerCommand>,
     reports: Receiver<VisionStatus>,
+    observation: ObservationHandle,
     thread: Option<JoinHandle<()>>,
     config: ObservationConfig,
     requested_active: bool,
@@ -107,9 +366,11 @@ impl VisionService {
         let (command_tx, command_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
         let mode = config.mode;
+        let shared = Arc::new(MonitorShared::new());
+        let worker_shared = Arc::clone(&shared);
         let (thread, spawn_error) = match thread::Builder::new()
             .name("enam-vision".to_string())
-            .spawn(move || worker_loop(command_rx, report_tx, mode, connector))
+            .spawn(move || worker_loop(command_rx, report_tx, mode, connector, worker_shared))
         {
             Ok(thread) => (Some(thread), None),
             Err(err) => (
@@ -117,15 +378,25 @@ impl VisionService {
                 Some(format!("cannot start observation worker thread: {err}")),
             ),
         };
+        let observation = ObservationHandle {
+            shared,
+            commands: command_tx.clone(),
+        };
         Self {
             commands: command_tx,
             reports: report_rx,
+            observation,
             thread,
             config,
             requested_active: false,
             cancel: None,
             spawn_error,
         }
+    }
+
+    /// Cloneable handle for agent reasoning and verification.
+    pub fn observation_handle(&self) -> ObservationHandle {
+        self.observation.clone()
     }
 
     pub fn mode(&self) -> PreprocessMode {
@@ -145,16 +416,28 @@ impl VisionService {
         }
         self.requested_active = active;
         if active {
+            let epoch = self.observation.shared.begin_pending();
             let cancel = CancellationToken::new();
             self.cancel = Some(cancel.clone());
-            let _ = self.commands.send(WorkerCommand::Start {
-                config: self.config.clone(),
-                cancel,
-            });
+            if self
+                .commands
+                .send(WorkerCommand::Start {
+                    config: self.config.clone(),
+                    cancel,
+                    epoch,
+                })
+                .is_err()
+            {
+                self.observation.shared.mark_stopped(
+                    epoch,
+                    Some("observation worker is not available".to_string()),
+                );
+            }
         } else {
             if let Some(cancel) = self.cancel.take() {
                 cancel.cancel();
             }
+            self.observation.shared.stop_requested();
             let _ = self.commands.send(WorkerCommand::Stop);
         }
     }
@@ -181,6 +464,7 @@ impl VisionService {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
+        self.observation.shared.stop_requested();
         let _ = self.commands.send(WorkerCommand::Stop);
         let _ = self.commands.send(WorkerCommand::Shutdown);
         if let Some(thread) = self.thread.take() {
@@ -227,6 +511,7 @@ fn worker_loop(
     reports: Sender<VisionStatus>,
     initial_mode: PreprocessMode,
     connector: Connector,
+    shared: Arc<MonitorShared>,
 ) {
     let mut mode = initial_mode;
     let mut active: Option<ActiveSession> = None;
@@ -236,7 +521,14 @@ fn worker_loop(
         loop {
             match commands.try_recv() {
                 Ok(command) => {
-                    if apply_command(command, &mut active, &mut mode, &connector, &reports) {
+                    if apply_command(
+                        command,
+                        &mut active,
+                        &mut mode,
+                        &connector,
+                        &reports,
+                        &shared,
+                    ) {
                         shutdown = true;
                         break;
                     }
@@ -251,7 +543,12 @@ fn worker_loop(
         if shutdown {
             if let Some(mut session) = active.take() {
                 session.cancel.cancel();
-                stop_session(&mut session, ObservationStopReason::Requested, &reports);
+                stop_session(
+                    &mut session,
+                    ObservationStopReason::Requested,
+                    &reports,
+                    &shared,
+                );
             }
             break;
         }
@@ -259,7 +556,14 @@ fn worker_loop(
         match active.as_mut() {
             None => match commands.recv() {
                 Ok(command) => {
-                    if apply_command(command, &mut active, &mut mode, &connector, &reports) {
+                    if apply_command(
+                        command,
+                        &mut active,
+                        &mut mode,
+                        &connector,
+                        &reports,
+                        &shared,
+                    ) {
                         break;
                     }
                 }
@@ -268,7 +572,12 @@ fn worker_loop(
             Some(session) => {
                 if session.cancel.is_cancelled() {
                     let mut stopped = active.take().expect("session present");
-                    stop_session(&mut stopped, ObservationStopReason::Requested, &reports);
+                    stop_session(
+                        &mut stopped,
+                        ObservationStopReason::Requested,
+                        &reports,
+                        &shared,
+                    );
                     continue;
                 }
                 let elapsed = session.started.elapsed();
@@ -279,6 +588,9 @@ fn worker_loop(
                     for event in &events {
                         emit_event(session, event, &reports);
                     }
+                    let latest = session.session.latest();
+                    let error = session.last_error.clone();
+                    shared.record_capture(session.epoch, latest, stopped, error);
                     if stopped {
                         active = None;
                     }
@@ -289,7 +601,14 @@ fn worker_loop(
                     .max(Duration::from_millis(1));
                 match commands.recv_timeout(wait) {
                     Ok(command) => {
-                        if apply_command(command, &mut active, &mut mode, &connector, &reports) {
+                        if apply_command(
+                            command,
+                            &mut active,
+                            &mut mode,
+                            &connector,
+                            &reports,
+                            &shared,
+                        ) {
                             break;
                         }
                     }
@@ -297,7 +616,12 @@ fn worker_loop(
                     Err(RecvTimeoutError::Disconnected) => {
                         let mut stopped = active.take().expect("session present");
                         stopped.cancel.cancel();
-                        stop_session(&mut stopped, ObservationStopReason::Requested, &reports);
+                        stop_session(
+                            &mut stopped,
+                            ObservationStopReason::Requested,
+                            &reports,
+                            &shared,
+                        );
                         break;
                     }
                 }
@@ -313,15 +637,29 @@ fn apply_command(
     mode: &mut PreprocessMode,
     connector: &Connector,
     reports: &Sender<VisionStatus>,
+    shared: &MonitorShared,
 ) -> bool {
     match command {
-        WorkerCommand::Start { config, cancel } => {
+        WorkerCommand::Start {
+            config,
+            cancel,
+            epoch,
+        } => {
+            if !shared.is_epoch_current(epoch) {
+                return false;
+            }
             *mode = config.mode;
             if let Some(mut current) = active.take() {
                 current.cancel.cancel();
-                stop_session(&mut current, ObservationStopReason::Requested, reports);
+                stop_session(
+                    &mut current,
+                    ObservationStopReason::Requested,
+                    reports,
+                    shared,
+                );
             }
-            if let Some(started) = start_session(config, cancel, connector, reports) {
+            if let Some(started) = start_session(config, cancel, epoch, connector, reports, shared)
+            {
                 *active = Some(started);
             }
             false
@@ -329,14 +667,30 @@ fn apply_command(
         WorkerCommand::Stop => {
             if let Some(mut current) = active.take() {
                 current.cancel.cancel();
-                stop_session(&mut current, ObservationStopReason::Requested, reports);
+                stop_session(
+                    &mut current,
+                    ObservationStopReason::Requested,
+                    reports,
+                    shared,
+                );
+            }
+            false
+        }
+        WorkerCommand::CaptureNow => {
+            if let Some(current) = active.as_mut() {
+                current.session.schedule_capture_now();
             }
             false
         }
         WorkerCommand::Shutdown => {
             if let Some(mut current) = active.take() {
                 current.cancel.cancel();
-                stop_session(&mut current, ObservationStopReason::Requested, reports);
+                stop_session(
+                    &mut current,
+                    ObservationStopReason::Requested,
+                    reports,
+                    shared,
+                );
             }
             true
         }
@@ -346,18 +700,31 @@ fn apply_command(
 fn start_session(
     config: ObservationConfig,
     cancel: CancellationToken,
+    epoch: u64,
     connector: &Connector,
     reports: &Sender<VisionStatus>,
+    shared: &MonitorShared,
 ) -> Option<ActiveSession> {
+    if !shared.is_epoch_current(epoch) {
+        return None;
+    }
     if cancel.is_cancelled() {
+        shared.mark_stopped(epoch, None);
         return None;
     }
     let source = match connector(&cancel) {
         Ok(source) => source,
-        Err(CaptureError::Stopped) => return None,
+        Err(CaptureError::Stopped) => {
+            shared.mark_stopped(epoch, None);
+            return None;
+        }
         Err(err) => {
+            if !shared.is_epoch_current(epoch) {
+                return None;
+            }
             let mode = config.mode;
             let message = err.to_string();
+            shared.mark_stopped(epoch, Some(message.clone()));
             send_status(
                 reports,
                 VisionStatus {
@@ -372,7 +739,7 @@ fn start_session(
             return None;
         }
     };
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || !shared.is_epoch_current(epoch) {
         let mut source = source;
         source.stop();
         return None;
@@ -382,6 +749,10 @@ fn start_session(
     let mut session = match ObservationSession::new(source, config) {
         Ok(session) => session,
         Err(err) => {
+            if !shared.is_epoch_current(epoch) {
+                return None;
+            }
+            shared.mark_stopped(epoch, Some(err.clone()));
             send_status(
                 reports,
                 VisionStatus {
@@ -396,12 +767,18 @@ fn start_session(
             return None;
         }
     };
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || !shared.is_epoch_current(epoch) {
+        let _ = session.stop(Duration::ZERO, ObservationStopReason::Requested);
+        return None;
+    }
+    let monitors = session.monitors().to_vec();
+    if !shared.begin_session(epoch, monitors) {
         let _ = session.stop(Duration::ZERO, ObservationStopReason::Requested);
         return None;
     }
     let mut active = ActiveSession {
         session,
+        epoch,
         started: Instant::now(),
         backend,
         mode,
@@ -417,11 +794,13 @@ fn stop_session(
     active: &mut ActiveSession,
     reason: ObservationStopReason,
     reports: &Sender<VisionStatus>,
+    shared: &MonitorShared,
 ) {
     let elapsed = active.started.elapsed();
     if let Some(event) = active.session.stop(elapsed, reason) {
         emit_event(active, &event, reports);
     }
+    shared.mark_stopped(active.epoch, active.last_error.clone());
 }
 
 fn emit_event(
@@ -772,5 +1151,140 @@ mod tests {
             "shutdown waited on a cancelled connection: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn observation_handle_waits_for_real_frames_and_capture_cycles() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let connector: Connector = {
+            let polls = Arc::clone(&polls);
+            Arc::new(move |_| {
+                let stopped = Arc::new(AtomicBool::new(false));
+                let mut frames = VecDeque::new();
+                frames.push_back(Ok(FramePoll::Frame(captured_frame())));
+                Ok(Box::new(FakeSource::new(
+                    frames,
+                    Arc::clone(&polls),
+                    stopped,
+                )))
+            })
+        };
+        let mut service = VisionService::with_connector(
+            ObservationConfig::for_mode(PreprocessMode::Balanced),
+            connector,
+        );
+        let handle = service.observation_handle();
+        service.set_active(true);
+        let cancel = CancellationToken::new();
+        let view = handle
+            .wait_for_frame(0, Duration::from_secs(2), &cancel)
+            .expect("fresh frame");
+        assert_eq!(view.frame_id(), Some(1));
+        assert!(!view.monitors.is_empty());
+        assert!(view.monitors[0].rect.width > 0);
+
+        // Force an immediate extra capture cycle; even when no new distinct
+        // frame is accepted, the generation must advance after the poll.
+        let before = handle.snapshot();
+        assert!(handle.request_capture_now());
+        let after = handle
+            .wait_for_capture(before.capture_generation, Duration::from_secs(2), &cancel)
+            .expect("capture cycle");
+        assert!(after.capture_generation > before.capture_generation);
+        assert!(polls.load(Ordering::SeqCst) >= 2);
+
+        service.set_active(false);
+        let stopped =
+            handle.wait_for_capture(after.capture_generation, Duration::from_secs(1), &cancel);
+        assert!(matches!(stopped, Err(ObservationWaitError::Stopped(None))));
+        service.shutdown();
+    }
+
+    #[test]
+    fn observation_handle_reports_stop_errors_and_timeouts() {
+        let connector: Connector = Arc::new(|_| {
+            Err(CaptureError::Unavailable(
+                "no usable capture backend".to_string(),
+            ))
+        });
+        let mut service = VisionService::with_connector(
+            ObservationConfig::for_mode(PreprocessMode::LowResource),
+            connector,
+        );
+        let handle = service.observation_handle();
+        service.set_active(true);
+        let cancel = CancellationToken::new();
+        let result = handle.wait_for_frame(0, Duration::from_secs(2), &cancel);
+        match result {
+            Err(ObservationWaitError::Stopped(Some(reason))) => {
+                assert!(reason.contains("no usable capture backend"));
+            }
+            other => panic!("unexpected wait result: {other:?}"),
+        }
+        service.shutdown();
+    }
+
+    #[test]
+    fn observation_handle_wait_is_cancellable_and_bounded() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let connector: Connector = {
+            let polls = Arc::clone(&polls);
+            Arc::new(move |_| {
+                let stopped = Arc::new(AtomicBool::new(false));
+                Ok(Box::new(FakeSource::new(
+                    VecDeque::new(),
+                    Arc::clone(&polls),
+                    stopped,
+                )))
+            })
+        };
+        let mut service = VisionService::with_connector(
+            ObservationConfig::for_mode(PreprocessMode::LowResource),
+            connector,
+        );
+        let handle = service.observation_handle();
+        service.set_active(true);
+        let cancel = CancellationToken::new();
+        let waiter = handle.clone();
+        let wait_cancel = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            wait_cancel.cancel();
+        });
+        let started = Instant::now();
+        let result = handle.wait_for_frame(0, Duration::from_secs(2), &cancel);
+        assert_eq!(result.unwrap_err(), ObservationWaitError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        trigger.join().unwrap();
+
+        let timeout_cancel = CancellationToken::new();
+        let started = Instant::now();
+        let result = waiter.wait_for_frame(0, Duration::from_millis(50), &timeout_cancel);
+        assert_eq!(result.unwrap_err(), ObservationWaitError::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        service.shutdown();
+    }
+
+    #[test]
+    fn stale_worker_stop_cannot_clear_newer_activation() {
+        let shared = MonitorShared::new();
+        let first = shared.begin_pending();
+        shared.stop_requested();
+        let second = shared.begin_pending();
+        assert!(!shared.begin_session(first, Vec::new()));
+        assert!(shared.begin_session(second, Vec::new()));
+
+        shared.mark_stopped(first, Some("stale failure".to_string()));
+        shared.record_capture(first, None, true, Some("stale failure".to_string()));
+        {
+            let state = shared.lock();
+            assert!(state.active);
+            assert!(state.last_error.is_none());
+        }
+
+        shared.mark_stopped(second, Some("current failure".to_string()));
+        let state = shared.lock();
+        assert!(!state.active);
+        assert_eq!(state.last_error.as_deref(), Some("current failure"));
     }
 }

@@ -60,7 +60,11 @@ fn main() -> Result<()> {
         if let Some(warning) = warning {
             println!("Configuration warning: {warning}");
         }
-        return print_diagnostics(&config_path, &store.config().audio);
+        return print_diagnostics(
+            &config_path,
+            &store.config().audio,
+            &store.config().provider,
+        );
     }
 
     let (store, warning) = ConfigStore::load_or_default(config_path);
@@ -171,7 +175,11 @@ fn download_whisper_model(size: WhisperModelSize) -> Result<()> {
     Ok(())
 }
 
-fn print_diagnostics(config_path: &Path, audio: &AudioConfig) -> Result<()> {
+fn print_diagnostics(
+    config_path: &Path,
+    audio: &AudioConfig,
+    provider: &enam::brain::provider::ProviderConfig,
+) -> Result<()> {
     gtk4::init().context("cannot initialize GTK4 (is a graphical display available?)")?;
     let display = gtk4::gdk::Display::default().context("no display is available")?;
     let capabilities = PlatformCapabilities::detect(&display);
@@ -274,6 +282,30 @@ fn print_diagnostics(config_path: &Path, audio: &AudioConfig) -> Result<()> {
         Err(err) => println!("Local TTS (spd-say): unavailable ({err})"),
     }
     println!("TTS enabled: {}", audio.tts_enabled);
+    println!("AI provider selection: {}", provider.provider.label());
+    println!(
+        "AI provider endpoint: {}",
+        provider.endpoint.as_deref().unwrap_or("(default)")
+    );
+    println!(
+        "AI provider model: {}",
+        provider.model.as_deref().unwrap_or("(auto/none)")
+    );
+    match provider.validate() {
+        Ok(()) => {
+            let (_, status) = enam::brain::provider::provider_status(provider);
+            println!(
+                "AI provider status: {} ({})",
+                if status.available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                status.label
+            );
+        }
+        Err(err) => println!("AI provider configuration: invalid ({err})"),
+    }
 
     match enam::platform::x11_capture::probe_x11_capture() {
         Ok(probe) => {
