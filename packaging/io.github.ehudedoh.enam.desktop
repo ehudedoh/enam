@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ENAM
+Comment=Native desktop AI assistant for Linux
+Exec=enam
+Icon=io.github.ehudedoh.enam
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+StartupWMClass=io.github.ehudedoh.enam

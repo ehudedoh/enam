@@ -76,6 +76,17 @@ unsafe extern "C" {
         event_mask: c_long,
         event: *mut XEvent,
     ) -> c_int;
+    fn XGetInputFocus(
+        display: *mut XDisplay,
+        focus_return: *mut XWindow,
+        revert_to_return: *mut c_int,
+    ) -> c_int;
+    fn XSetInputFocus(
+        display: *mut XDisplay,
+        focus: XWindow,
+        revert_to: c_int,
+        time: c_ulong,
+    ) -> c_int;
 }
 
 #[repr(C)]
@@ -184,13 +195,49 @@ unsafe fn create_window() -> Option<TestWindow> {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    activate_window(display, window);
-    XSync(display, 0);
     // XWayland hands X11 keyboard focus over asynchronously after
-    // `_NET_ACTIVE_WINDOW`; give the compositor time to complete the switch
-    // before the test injects keys.
-    std::thread::sleep(Duration::from_millis(2000));
+    // `_NET_ACTIVE_WINDOW`. Poll the actual X input focus instead of relying on
+    // a fixed sleep so slow or contended sessions are still reliable.
+    let focus_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        activate_window(display, window);
+        XSync(display, 0);
+        if wait_for_focus(display, window) {
+            break;
+        }
+        if Instant::now() >= focus_deadline {
+            // Fall back to setting focus directly inside the X server. Some
+            // XWayland/compositor combinations ignore the EWMH request for
+            // override-redirect windows but accept XSetInputFocus.
+            XSetInputFocus(display, window, 2, 0);
+            XSync(display, 0);
+            if !wait_for_focus(display, window) {
+                XDestroyWindow(display, window);
+                XSync(display, 0);
+                XCloseDisplay(display);
+                return None;
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Some(TestWindow { display, window })
+}
+
+unsafe fn wait_for_focus(display: *mut XDisplay, window: XWindow) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let mut focus: XWindow = 0;
+        let mut revert_to: c_int = 0;
+        XGetInputFocus(display, &mut focus, &mut revert_to);
+        if focus == window {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 unsafe fn activate_window(display: *mut XDisplay, window: XWindow) {

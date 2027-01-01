@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.ehudedoh.enam</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ENAM</name>
+  <summary>Native desktop AI assistant</summary>
+  <description>
+    <p>
+      ENAM combines local speech recognition, screen observation, verified
+      desktop automation, and configurable local or cloud AI providers.
+    </p>
+    <p>
+      Screen capture and input use native X11 or Wayland desktop portals.
+      Permission switches, confirmation prompts, and an emergency stop keep
+      the user in control.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.ehudedoh.enam.desktop</launchable>
+  <url type="homepage">https://github.com/ehudedoh/enam</url>
+  <url type="bugtracker">https://github.com/ehudedoh/enam/issues</url>
+  <developer_name>ehudedoh</developer_name>
+  <provides>
+    <binary>enam</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2027-01-01"/>
+  </releases>
+</component>
