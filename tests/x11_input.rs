@@ -87,6 +87,21 @@ unsafe extern "C" {
         revert_to: c_int,
         time: c_ulong,
     ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn XGetWindowProperty(
+        display: *mut XDisplay,
+        window: XWindow,
+        property: c_ulong,
+        long_offset: c_long,
+        long_length: c_long,
+        delete: c_int,
+        req_type: c_ulong,
+        actual_type_return: *mut c_ulong,
+        actual_format_return: *mut c_int,
+        nitems_return: *mut c_ulong,
+        bytes_after_return: *mut c_ulong,
+        prop_return: *mut *mut u8,
+    ) -> c_int;
 }
 
 #[repr(C)]
@@ -150,6 +165,7 @@ struct XButtonEvent {
 struct TestWindow {
     display: *mut XDisplay,
     window: XWindow,
+    use_ewmh: bool,
 }
 
 impl Drop for TestWindow {
@@ -159,6 +175,75 @@ impl Drop for TestWindow {
             XSync(self.display, 0);
             XCloseDisplay(self.display);
         }
+    }
+}
+
+unsafe fn read_root_window_property(
+    display: *mut XDisplay,
+    name: &std::ffi::CStr,
+) -> Option<XWindow> {
+    let atom = XInternAtom(display, name.as_ptr(), 0);
+    if atom == 0 {
+        return None;
+    }
+    let root = XDefaultRootWindow(display);
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut u8 = std::ptr::null_mut();
+    let status = XGetWindowProperty(
+        display,
+        root,
+        atom,
+        0,
+        1,
+        0,
+        0,
+        &mut actual_type,
+        &mut actual_format,
+        &mut nitems,
+        &mut bytes_after,
+        &mut prop,
+    );
+    if status != 0 || prop.is_null() {
+        return None;
+    }
+    let value = if actual_type != 0 && actual_format == 32 && nitems >= 1 {
+        *(prop as *const c_ulong)
+    } else {
+        0
+    };
+    XFree(prop as *mut c_void);
+    if value == 0 {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+unsafe fn has_ewmh_wm(display: *mut XDisplay) -> bool {
+    read_root_window_property(display, c"_NET_SUPPORTING_WM_CHECK").is_some()
+}
+
+unsafe fn active_window(display: *mut XDisplay) -> Option<XWindow> {
+    read_root_window_property(display, c"_NET_ACTIVE_WINDOW")
+}
+
+unsafe fn wait_for_active_window(
+    display: *mut XDisplay,
+    window: XWindow,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if active_window(display) == Some(window) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -189,39 +274,51 @@ unsafe fn create_window() -> Option<TestWindow> {
             break;
         }
         if Instant::now() >= deadline {
+            XDestroyWindow(display, window);
+            XSync(display, 0);
             XCloseDisplay(display);
             return None;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // XWayland hands X11 keyboard focus over asynchronously after
-    // `_NET_ACTIVE_WINDOW`. Poll the actual X input focus instead of relying on
-    // a fixed sleep so slow or contended sessions are still reliable.
-    let focus_deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        activate_window(display, window);
-        XSync(display, 0);
-        if wait_for_focus(display, window) {
-            break;
-        }
-        if Instant::now() >= focus_deadline {
-            // Fall back to setting focus directly inside the X server. Some
-            // XWayland/compositor combinations ignore the EWMH request for
-            // override-redirect windows but accept XSetInputFocus.
-            XSetInputFocus(display, window, 2, 0);
+    // Under XWayland, XGetInputFocus can report our window while the
+    // compositor still routes physical/XTEST keys to a native Wayland window.
+    // Wait for the compositor to advertise our window as _NET_ACTIVE_WINDOW
+    // before injecting keys. On bare X11 without an EWMH window manager, fall
+    // back to XSetInputFocus directly.
+    let use_ewmh = has_ewmh_wm(display);
+    let mut activated = false;
+    if use_ewmh {
+        let focus_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            activate_window(display, window);
             XSync(display, 0);
-            if !wait_for_focus(display, window) {
-                XDestroyWindow(display, window);
-                XSync(display, 0);
-                XCloseDisplay(display);
-                return None;
+            if wait_for_active_window(display, window, Duration::from_millis(500)) {
+                activated = true;
+                break;
             }
-            break;
+            if Instant::now() >= focus_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
+    } else {
+        XSetInputFocus(display, window, 2, 0);
+        XSync(display, 0);
+        activated = wait_for_focus(display, window);
     }
-    Some(TestWindow { display, window })
+    if !activated {
+        XDestroyWindow(display, window);
+        XSync(display, 0);
+        XCloseDisplay(display);
+        return None;
+    }
+    Some(TestWindow {
+        display,
+        window,
+        use_ewmh,
+    })
 }
 
 unsafe fn wait_for_focus(display: *mut XDisplay, window: XWindow) -> bool {
@@ -237,6 +334,26 @@ unsafe fn wait_for_focus(display: *mut XDisplay, window: XWindow) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+unsafe fn ensure_active(test: &TestWindow) -> bool {
+    if test.use_ewmh {
+        if active_window(test.display) == Some(test.window) {
+            return true;
+        }
+        for _ in 0..10 {
+            activate_window(test.display, test.window);
+            XSync(test.display, 0);
+            if wait_for_active_window(test.display, test.window, Duration::from_millis(200)) {
+                return true;
+            }
+        }
+        false
+    } else {
+        XSetInputFocus(test.display, test.window, 2, 0);
+        XSync(test.display, 0);
+        wait_for_focus(test.display, test.window)
     }
 }
 
@@ -274,6 +391,27 @@ unsafe fn wait_event(test: &TestWindow, mask: c_long, timeout: Duration) -> Opti
     }
 }
 
+unsafe fn wait_keysym(test: &TestWindow, expected: char, timeout: Duration) -> Option<XEvent> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let Some(event) = wait_event(
+            test,
+            KEY_PRESS_MASK,
+            remaining.min(Duration::from_millis(200)),
+        ) else {
+            continue;
+        };
+        let keysym = XLookupKeysym(&event as *const XEvent as *mut XKeyEvent, 0);
+        if keysym as u32 == expected as u32 {
+            return Some(event);
+        }
+    }
+}
+
 unsafe fn mapping_snapshot(display: *mut XDisplay) -> Vec<XKeySym> {
     let (mut min, mut max) = (0i32, 0i32);
     XDisplayKeycodes(display, &mut min, &mut max);
@@ -304,45 +442,76 @@ fn x11_backend_injects_real_pointer_and_keyboard_events() {
 
     let cancel = CancellationToken::new();
 
-    // ASCII text arrives with the expected keysyms.
-    backend
-        .perform(
-            &DesktopAction::TypeText {
-                text: "ab".to_string(),
-            },
-            &cancel,
-        )
-        .unwrap();
+    // ASCII text arrives with the expected keysyms. Retry after reactivating
+    // the window in case the compositor stole focus during a desktop event.
     for expected in ['a', 'b'] {
-        let event = unsafe { wait_event(&test, KEY_PRESS_MASK, Duration::from_secs(3)) }
-            .unwrap_or_else(|| panic!("no key event for '{expected}'"));
-        let key = unsafe { &*(&event as *const XEvent as *const XKeyEvent) };
-        assert_eq!(key.type_, KEY_PRESS);
-        let keysym = unsafe { XLookupKeysym(&event as *const XEvent as *mut XKeyEvent, 0) };
-        assert_eq!(keysym as u32, expected as u32, "keysym mismatch");
+        let mut delivered = false;
+        for attempt in 0..5 {
+            assert!(
+                unsafe { ensure_active(&test) },
+                "test window lost activation"
+            );
+            backend
+                .perform(
+                    &DesktopAction::TypeText {
+                        text: expected.to_string(),
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            if let Some(event) = unsafe { wait_keysym(&test, expected, Duration::from_millis(750)) }
+            {
+                let key = unsafe { &*(&event as *const XEvent as *const XKeyEvent) };
+                assert_eq!(key.type_, KEY_PRESS);
+                delivered = true;
+                break;
+            }
+            eprintln!(
+                "retrying key '{expected}' after focus handoff (attempt {})",
+                attempt + 1
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(delivered, "no key event for '{expected}'");
     }
 
     // A modified chord is delivered with the control modifier held. The first
     // key event is the Control modifier itself, so scan for the 'c' press.
-    backend
-        .perform(
-            &DesktopAction::KeyPress {
-                chord: KeyChord::new(Modifiers::ctrl(), Key::Char('c')),
-            },
-            &cancel,
-        )
-        .unwrap();
     let mut found_chord = false;
-    for _ in 0..8 {
-        let Some(event) = (unsafe { wait_event(&test, KEY_PRESS_MASK, Duration::from_secs(3)) })
-        else {
-            break;
-        };
-        let key = unsafe { &*(&event as *const XEvent as *const XKeyEvent) };
-        let keysym = unsafe { XLookupKeysym(&event as *const XEvent as *mut XKeyEvent, 0) };
-        if keysym as u32 == 'c' as u32 {
-            assert_ne!(key.state & CONTROL_MASK, 0, "control modifier not held");
-            found_chord = true;
+    for _attempt in 0..5 {
+        assert!(
+            unsafe { ensure_active(&test) },
+            "test window lost activation"
+        );
+        backend
+            .perform(
+                &DesktopAction::KeyPress {
+                    chord: KeyChord::new(Modifiers::ctrl(), Key::Char('c')),
+                },
+                &cancel,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(event) = (unsafe {
+                wait_event(
+                    &test,
+                    KEY_PRESS_MASK,
+                    remaining.min(Duration::from_millis(200)),
+                )
+            }) else {
+                continue;
+            };
+            let key = unsafe { &*(&event as *const XEvent as *const XKeyEvent) };
+            let keysym = unsafe { XLookupKeysym(&event as *const XEvent as *mut XKeyEvent, 0) };
+            if keysym as u32 == 'c' as u32 {
+                assert_ne!(key.state & CONTROL_MASK, 0, "control modifier not held");
+                found_chord = true;
+                break;
+            }
+        }
+        if found_chord {
             break;
         }
     }
@@ -351,18 +520,28 @@ fn x11_backend_injects_real_pointer_and_keyboard_events() {
     // Unmapped characters are typed through a temporary keycode whose original
     // mapping is always restored afterwards.
     let before = unsafe { mapping_snapshot(test.display) };
-    backend
-        .perform(
-            &DesktopAction::TypeText {
-                text: "é".to_string(),
-            },
-            &cancel,
-        )
-        .unwrap();
+    let mut unicode_event = None;
+    for _attempt in 0..5 {
+        assert!(
+            unsafe { ensure_active(&test) },
+            "test window lost activation"
+        );
+        backend
+            .perform(
+                &DesktopAction::TypeText {
+                    text: "é".to_string(),
+                },
+                &cancel,
+            )
+            .unwrap();
+        if let Some(event) = unsafe { wait_keysym(&test, 'é', Duration::from_millis(750)) } {
+            unicode_event = Some(event);
+            break;
+        }
+    }
     let after = unsafe { mapping_snapshot(test.display) };
     assert_eq!(before, after, "keyboard mapping was not restored");
-    let unicode_event = unsafe { wait_event(&test, KEY_PRESS_MASK, Duration::from_secs(3)) }
-        .expect("no key event delivered for unmapped character");
+    let unicode_event = unicode_event.expect("no key event delivered for unmapped character");
     let unicode_key = unsafe { &*(&unicode_event as *const XEvent as *const XKeyEvent) };
     assert_ne!(unicode_key.keycode, 0);
 
