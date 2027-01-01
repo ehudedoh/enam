@@ -112,7 +112,7 @@ Provider settings under `"provider"` in `config.json`:
 ```json
 {
   "provider": "gemini",
-  "model": "gemini-2.5-flash",
+  "model": "gemini-3.5-flash-lite",
   "endpoint": null,
   "api_key_env": null,
   "temperature": 0.0,

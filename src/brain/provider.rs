@@ -26,7 +26,7 @@ pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_GEMINI_KEY_ENV: &str = "GEMINI_API_KEY";
 /// Default model for the cloud Gemini API. Users can override it in config.
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCELLATION_POLL: Duration = Duration::from_millis(20);
