@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::app::state::AgentState;
 use crate::control::cancellation::CancellationToken;
 use crate::platform::is_wayland_session;
+use crate::platform::portal_permissions::{default_store, PortalPermissionStore};
 use crate::platform::wayland_capture::{WaylandScreenCastCapture, PORTAL_START_TIMEOUT};
 use crate::platform::x11_capture::X11Capture;
 use crate::vision::capture::{CaptureError, CaptureTarget, FrameSource, MonitorInfo};
@@ -362,6 +363,19 @@ impl VisionService {
         Self::with_connector(config, Arc::new(default_connector))
     }
 
+    /// Build the observation service with an explicit portal restore-token
+    /// store shared with the desktop input backend.
+    pub fn new_with_portal_store(config: ObservationConfig, store: PortalPermissionStore) -> Self {
+        let connector: Connector = Arc::new(move |cancel| {
+            connect_preferred_source_with_store(
+                CaptureTarget::PrimaryMonitor,
+                cancel,
+                store.clone(),
+            )
+        });
+        Self::with_connector(config, connector)
+    }
+
     pub(crate) fn with_connector(config: ObservationConfig, connector: Connector) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
@@ -495,8 +509,30 @@ pub fn connect_preferred_source(
         return Err(CaptureError::Stopped);
     }
     if is_wayland_session() {
-        WaylandScreenCastCapture::connect_cancellable(target, PORTAL_START_TIMEOUT, cancel.clone())
-            .map(|source| Box::new(source) as Box<dyn FrameSource>)
+        connect_preferred_source_with_store(target, cancel, default_store())
+    } else {
+        X11Capture::connect(target).map(|source| Box::new(source) as Box<dyn FrameSource>)
+    }
+}
+
+/// Connect through the preferred backend using an explicit portal
+/// restore-token store shared with the input backend.
+pub fn connect_preferred_source_with_store(
+    target: CaptureTarget,
+    cancel: &CancellationToken,
+    store: PortalPermissionStore,
+) -> Result<Box<dyn FrameSource>, CaptureError> {
+    if cancel.is_cancelled() {
+        return Err(CaptureError::Stopped);
+    }
+    if is_wayland_session() {
+        WaylandScreenCastCapture::connect_cancellable_with_store(
+            target,
+            PORTAL_START_TIMEOUT,
+            cancel.clone(),
+            store,
+        )
+        .map(|source| Box::new(source) as Box<dyn FrameSource>)
     } else {
         X11Capture::connect(target).map(|source| Box::new(source) as Box<dyn FrameSource>)
     }

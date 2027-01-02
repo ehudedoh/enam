@@ -19,6 +19,7 @@ use crate::control::geometry::{Rect, ScreenGeometry};
 use crate::control::permissions::PermissionSet;
 use crate::control::InputBackend;
 use crate::platform::is_wayland_session;
+use crate::platform::portal_permissions::{default_store, PortalPermissionStore};
 use crate::platform::wayland_input::WaylandPortalInput;
 use crate::platform::x11_input::X11Input;
 use crate::vision::queue::ProcessedFrame;
@@ -104,10 +105,16 @@ pub type ExecutorFactory =
 
 /// Build the default executor backed by the real X11 or Wayland input backend.
 pub fn system_executor_factory() -> ExecutorFactory {
-    Arc::new(|geometry| {
+    system_executor_factory_with_store(default_store())
+}
+
+/// Build the default executor sharing an explicit portal restore-token store
+/// with the observation worker.
+pub fn system_executor_factory_with_store(store: PortalPermissionStore) -> ExecutorFactory {
+    Arc::new(move |geometry| {
         let backend: Box<dyn InputBackend> = if is_wayland_session() {
             Box::new(
-                WaylandPortalInput::connect()
+                WaylandPortalInput::connect_with_store(store.clone())
                     .map_err(|err| format!("Wayland input backend unavailable: {err}"))?,
             )
         } else {
@@ -1286,6 +1293,61 @@ mod tests {
                 outcome: AgentOutcome::Completed
             }
         )));
+    }
+
+    #[test]
+    fn sensitive_actions_are_never_remembered_and_confirm_each_time() {
+        let (mut vision, observation) = test_observation();
+        let sensitive = json!({"type": "type_text", "text": "sudo rm -rf /tmp/x"});
+        let provider = MockProvider::new(
+            vec![
+                planner_action(sensitive.clone()),
+                planner_action(sensitive),
+                planner_action(json!({
+                    "type": "complete_task",
+                    "summary": "Command typed twice",
+                    "evidence": "Both commands visible"
+                })),
+                verification(true, "Commands typed twice", "Both visible in terminal"),
+            ],
+            true,
+        );
+        let (factory, harness) = executor_factory(None);
+        let (tx, rx) = mpsc::channel();
+        let (control_tx, control_rx) = mpsc::channel();
+        let request = make_request(
+            "Type two commands",
+            provider,
+            observation,
+            factory,
+            CancellationToken::new(),
+        );
+        let handle = thread::spawn(move || run_agent(request, control_rx, &tx));
+
+        let mut events = collect_until_confirmation(&rx, Duration::from_secs(2));
+        assert!(harness.performed.lock().unwrap().is_empty());
+        control_tx.send(AgentControl::Confirm).unwrap();
+
+        events.extend(collect_until_confirmation(&rx, Duration::from_secs(2)));
+        assert_eq!(*harness.performed.lock().unwrap(), vec!["type_text"]);
+        let confirmations = events
+            .iter()
+            .filter(|event| matches!(event.kind, AgentEventKind::Confirmation { .. }))
+            .count();
+        assert_eq!(
+            confirmations, 2,
+            "each sensitive action needs its own confirmation"
+        );
+        control_tx.send(AgentControl::Confirm).unwrap();
+
+        let outcome = handle.join().unwrap();
+        events.extend(rx.try_iter());
+        vision.shutdown();
+        assert_eq!(outcome, AgentOutcome::Completed);
+        assert_eq!(
+            *harness.performed.lock().unwrap(),
+            vec!["type_text", "type_text"]
+        );
     }
 
     #[test]

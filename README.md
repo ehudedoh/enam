@@ -158,7 +158,10 @@ No credentials are written to disk or printed in logs or diagnostics.
   resumable. **Stop** interrupts the task immediately.
 - **Resume** re-observes the desktop and starts a fresh run; old actions are
   never replayed.
-- Sensitive actions require explicit **Confirm** or **Decline** in the panel.
+- Pointer, keyboard and text-entry permissions default to granted and are
+  remembered in `config.json`; sensitive or irreversible actions still always
+  require explicit **Confirm** or **Decline** in the panel and are never
+  blanket-approved.
 - Emergency stop: press **Escape twice** within the configured interval
   (`emergency_stop.double_escape_ms`, default 600 ms) or press **Stop** in the
   Floating Pill. Emergency stop is independent of the AI provider.
@@ -192,6 +195,9 @@ bounded duration or when the task is stopped/dismissed.
   capture backends, audio devices, and provider status.
 - `enam --observe 5` performs a real observation session and prints frame
   statistics for diagnostics.
-- Screen capture and input on Wayland use the XDG Desktop Portal and can show
-  a system permission dialog. On X11, capture uses `XGetImage`/XRandR and input
-  uses XTEST.
+- Screen capture and input on Wayland use the XDG Desktop Portal. The first
+  ScreenCast and RemoteDesktop use shows the system permission dialog; after
+  acceptance, ENAM stores owner-only restore tokens in
+  `portal_permissions.json` next to `config.json` and silently restores that
+  authorization on later runs until you revoke it in the desktop privacy
+  settings. On X11, capture uses `XGetImage`/XRandR and input uses XTEST.

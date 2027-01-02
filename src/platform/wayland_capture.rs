@@ -24,6 +24,9 @@ use zbus::{Connection, Proxy};
 
 use crate::control::cancellation::CancellationToken;
 use crate::control::geometry::Rect;
+use crate::platform::portal_permissions::{
+    apply_persistence_options, default_store, restore_token_from_results, PortalPermissionStore,
+};
 use crate::vision::capture::{
     CaptureError, CaptureTarget, CapturedFrame, FramePoll, FrameSource, MonitorInfo,
 };
@@ -246,8 +249,15 @@ impl WaylandScreenCastCapture {
     /// Connect to the ScreenCast portal and start receiving frames from the
     /// monitor the user shares. Only the primary portal-selected monitor (or
     /// monitor index 0) is representable because the portal chooses the source.
+    /// Remembered portal restore tokens prevent repeated permission dialogs
+    /// until the desktop permission is revoked.
     pub fn connect(target: CaptureTarget) -> Result<Self, CaptureError> {
-        Self::connect_cancellable(target, PORTAL_START_TIMEOUT, CancellationToken::new())
+        Self::connect_cancellable_with_store(
+            target,
+            PORTAL_START_TIMEOUT,
+            CancellationToken::new(),
+            default_store(),
+        )
     }
 
     /// Like [`Self::connect`], with an explicit wait for the portal selection
@@ -256,7 +266,12 @@ impl WaylandScreenCastCapture {
         target: CaptureTarget,
         start_timeout: Duration,
     ) -> Result<Self, CaptureError> {
-        Self::connect_cancellable(target, start_timeout, CancellationToken::new())
+        Self::connect_cancellable_with_store(
+            target,
+            start_timeout,
+            CancellationToken::new(),
+            default_store(),
+        )
     }
 
     /// Connect with a cancellation token that aborts a pending portal request
@@ -266,13 +281,25 @@ impl WaylandScreenCastCapture {
         start_timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<Self, CaptureError> {
-        future::block_on(Self::connect_async(target, start_timeout, cancel))
+        Self::connect_cancellable_with_store(target, start_timeout, cancel, default_store())
+    }
+
+    /// Connect with an explicit restore-token store so the observation worker
+    /// shares persistent portal grants with the input backend.
+    pub fn connect_cancellable_with_store(
+        target: CaptureTarget,
+        start_timeout: Duration,
+        cancel: CancellationToken,
+        store: PortalPermissionStore,
+    ) -> Result<Self, CaptureError> {
+        future::block_on(Self::connect_async(target, start_timeout, cancel, store))
     }
 
     async fn connect_async(
         target: CaptureTarget,
         start_timeout: Duration,
         cancel: CancellationToken,
+        store: PortalPermissionStore,
     ) -> Result<Self, CaptureError> {
         match target {
             CaptureTarget::PrimaryMonitor | CaptureTarget::Monitor(0) => {}
@@ -373,11 +400,13 @@ impl WaylandScreenCastCapture {
             return Err(CaptureError::Stopped);
         }
 
+        let restore_token = store.screen_cast_token();
         let select_token = fresh_token("select");
         let mut select_options = request_options(&select_token);
         select_options.insert("types", Value::from(SOURCE_TYPE_MONITOR));
         select_options.insert("multiple", Value::from(false));
         select_options.insert("cursor_mode", Value::from(CURSOR_MODE_EMBEDDED));
+        apply_persistence_options(&mut select_options, restore_token.as_deref());
         if let Err(err) = portal_request(
             &connection,
             &screencast,
@@ -416,6 +445,21 @@ impl WaylandScreenCastCapture {
                 return Err(err);
             }
         };
+        // Start consumes the previous single-use token and returns the next
+        // one. Persist it even if a later step of this connection fails.
+        match restore_token_from_results(&start_results) {
+            Ok(token) => {
+                if let Err(err) = store.set_screen_cast_token(token) {
+                    eprintln!("ENAM: could not save ScreenCast restore token: {err}");
+                }
+            }
+            Err(message) => {
+                eprintln!("ENAM: {message}");
+                if let Err(err) = store.set_screen_cast_token(None) {
+                    eprintln!("ENAM: could not clear ScreenCast restore token: {err}");
+                }
+            }
+        }
         if cancel.is_cancelled() {
             close_session(&connection, &session).await;
             return Err(CaptureError::Stopped);
@@ -1815,6 +1859,7 @@ mod tests {
             CaptureTarget::Monitor(2),
             Duration::from_millis(1),
             CancellationToken::new(),
+            PortalPermissionStore::in_memory(),
         ))
         .err()
         .expect("monitor index must be rejected");
@@ -1824,6 +1869,7 @@ mod tests {
             CaptureTarget::AllMonitors,
             Duration::from_millis(1),
             CancellationToken::new(),
+            PortalPermissionStore::in_memory(),
         ))
         .err()
         .expect("all monitors must be rejected");

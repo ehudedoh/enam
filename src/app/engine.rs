@@ -26,6 +26,7 @@ use crate::brain::conversation::Conversation;
 use crate::brain::provider::{provider_status, resolve_provider, AiProvider, ProviderConfig};
 use crate::control::cancellation::CancellationToken;
 use crate::control::permissions::PermissionSet;
+use crate::platform::portal_permissions::default_store;
 use crate::vision::runtime::{should_observe, VisionService, VisionStatus};
 
 /// Bounded command queue between the UI and the engine.
@@ -299,7 +300,9 @@ impl Engine {
             permissions: PermissionSet::all(),
             cloud_vision_allowed: true,
             annotations_visible: false,
-            executor_factory: crate::brain::agent::system_executor_factory(),
+            executor_factory: crate::brain::agent::system_executor_factory_with_store(
+                default_store(),
+            ),
             active_run: None,
             stale_workers: Vec::new(),
             next_run_id: 1,

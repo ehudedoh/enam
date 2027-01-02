@@ -21,6 +21,9 @@ use zbus::{Connection, Proxy};
 use crate::control::action::{DesktopAction, Key, KeyChord, Modifiers, MouseButton, NamedKey};
 use crate::control::backend::{InputBackend, InputCapabilities, InputError};
 use crate::control::cancellation::CancellationToken;
+use crate::platform::portal_permissions::{
+    apply_persistence_options, default_store, restore_token_from_results, PortalPermissionStore,
+};
 
 pub const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -143,18 +146,36 @@ pub struct WaylandPortalInput {
 
 impl WaylandPortalInput {
     /// Open a RemoteDesktop session, prompting the user for keyboard and
-    /// pointer access with a bounded wait for the permission dialog.
+    /// pointer access with a bounded wait for the permission dialog. On later
+    /// connections the remembered portal restore token avoids prompting again
+    /// until the permission is revoked in the desktop privacy settings.
     pub fn connect() -> Result<Self, InputError> {
-        future::block_on(Self::connect_async(PORTAL_START_TIMEOUT))
+        Self::connect_with_store(default_store())
     }
 
     /// Like [`Self::connect`], with a custom wait for the portal permission
     /// dialog.
     pub fn connect_with_timeout(start_timeout: Duration) -> Result<Self, InputError> {
-        future::block_on(Self::connect_async(start_timeout))
+        Self::connect_with_timeout_and_store(start_timeout, default_store())
     }
 
-    async fn connect_async(start_timeout: Duration) -> Result<Self, InputError> {
+    /// Connect using a specific restore-token store, sharing in-memory state
+    /// with the rest of the application.
+    pub fn connect_with_store(store: PortalPermissionStore) -> Result<Self, InputError> {
+        Self::connect_with_timeout_and_store(PORTAL_START_TIMEOUT, store)
+    }
+
+    pub fn connect_with_timeout_and_store(
+        start_timeout: Duration,
+        store: PortalPermissionStore,
+    ) -> Result<Self, InputError> {
+        future::block_on(Self::connect_async(start_timeout, store))
+    }
+
+    async fn connect_async(
+        start_timeout: Duration,
+        store: PortalPermissionStore,
+    ) -> Result<Self, InputError> {
         let never = CancellationToken::new();
         let connection = portal_call(
             &never,
@@ -174,6 +195,14 @@ impl WaylandPortalInput {
         .map_err(|err| {
             InputError::Unavailable(format!("cannot create RemoteDesktop proxy: {err}"))
         })?;
+        let portal_version = portal_call(
+            &never,
+            PORTAL_CONNECT_TIMEOUT,
+            "query RemoteDesktop version",
+            remote.get_property::<u32>("version"),
+        )
+        .await
+        .map_err(portal_unavailable)?;
         let available_types = portal_call(
             &never,
             PORTAL_CONNECT_TIMEOUT,
@@ -207,9 +236,13 @@ impl WaylandPortalInput {
         .await?;
         let session = session_handle_from_results(&create_results)?;
 
+        let restore_token = store.remote_desktop_token();
         let select_token = fresh_token("select");
         let mut select_options = request_options(&select_token);
         select_options.insert("types", Value::from(requested));
+        if portal_version >= 2 {
+            apply_persistence_options(&mut select_options, restore_token.as_deref());
+        }
         if let Err(err) = portal_request(
             &connection,
             &remote,
@@ -242,6 +275,23 @@ impl WaylandPortalInput {
                 return Err(err);
             }
         };
+        // Start consumes the previous single-use token and returns the next
+        // one. Persist it even if a later step of this connection fails.
+        if portal_version >= 2 {
+            match restore_token_from_results(&start_results) {
+                Ok(token) => {
+                    if let Err(err) = store.set_remote_desktop_token(token) {
+                        eprintln!("ENAM: could not save RemoteDesktop restore token: {err}");
+                    }
+                }
+                Err(message) => {
+                    eprintln!("ENAM: {message}");
+                    if let Err(err) = store.set_remote_desktop_token(None) {
+                        eprintln!("ENAM: could not clear RemoteDesktop restore token: {err}");
+                    }
+                }
+            }
+        }
         let granted = match granted_devices_from_results(&start_results) {
             Ok(devices) => devices,
             Err(err) => {
